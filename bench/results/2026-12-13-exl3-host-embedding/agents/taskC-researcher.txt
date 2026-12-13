@@ -1,0 +1,17 @@
+TASK C (research only, you are the researcher of a plan written by the coordinator).
+
+PROJECT: /run/media/system/BigDrive/Strata/Strata-EXL3-embhost - a COPY of the user's tree. Never touch or build /run/media/system/BigDrive/Strata/Strata-EXL3-clean (the original). Work only inside the copy; you are read-only anyway.
+
+Read first: AGENTS.md, then bench/results/2026-12-13-exl3-host-embedding/plan.md (especially "Measurement protocol"), then examples/qwen38-pruned-config.sh, examples/qwen38-pruned-pinned.sh, qwen38-pruned.json and CONTINUE.md.
+
+TASK C is the measurement harness for the A/B (STRATA_EXL3_EMB=vram versus host) plus the documentation this feature needs.
+
+Deliver a numbered brief that pins down:
+
+1. An A/B script design (bash, serialized with flock on ~/strata-bench.lock, a fresh process per run, 5 runs per arm) that launches the pinned EXL3 preset with exactly ONE variable changed between arms, recording per run: decode tokens/s, expert-cache slots/layer, VRAM free, cache hit rate, callback ms/output. Name the exact log lines it must parse and quote them from a real log: bench/results/2026-12-12-qwen38-pruned-rx9070/verification/fp16/control.log and .../database-1a.log. Say where the CSV and per-run logs should be written.
+2. How to pass the one variable: through qwen38-pruned.json's "env" block (the file examples/qwen38-pruned-config.sh launches) versus a temporary copy of that config. Say which is safer for reproducibility and why, and how the script must restore any file it edits.
+3. What the docs must say and where: docs/EXL3.md is the fork's engine doc - find the section that fits (search for the expert cache / VRAM sizing discussion) and quote the surrounding headings. Say whether docs/DETAILS.md needs a line, and what AGENTS.md demands of a documented default (measured numbers, what they were measured on, opt-in default, how it was checked).
+4. Acceptance criteria in machine-checkable terms, so a reviewer can say pass or fail from the CSVs alone.
+5. Guardrails: only one GPU run at a time, and nothing may write into the original tree.
+
+Do not edit files, do not run ninja/cmake, and do not start any model run (the coordinator holds the build lock and the GPU). Keep the report under 700 words.

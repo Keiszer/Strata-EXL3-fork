@@ -1,0 +1,120 @@
+
+ Drafting a sub-700-word numbered brief with verified log quotes and a not-verified section.
+
+ Adding a readiness probe check and lockfile guard, then defining CSV acceptance thresholds and doc updates.
+
+
+ $ grep -n '"/health"\|/health\|READY\|ready' serve/server.py | head -n 15; sed -n '25,30p' bench/results/2026-12-12-qwen38-pruned-rx9070/verification/repeat/pool-plan.md
+
+ ... (20 earlier lines, ctrl+o to expand)
+ can perturb overlap. Existing [wall and graph measurements](../../decode-timing.md) are reference points.
+ * Fill gaps with opt-in preallocated layer records keyed by phase, round, window size, layer and wave. Record planning, distinct hits/misses, victim selection, balance moves, worker wake/join,
+ enqueue and completion waits. Correlate with sampled HIP events for transfer, plan upload, expert kernels, shared-expert overlap and final dependency. Write records after generation. Avoid extra
+ waits inside the layer loop.
+ * Compare matched fast and slow rounds. Reconcile elapsed time against the request timer. Overlapping transfers and compute cannot be added as independent savings.
+
+ Took 0.0s
+
+
+
+ $ hc send "$HC_TERMINAL_ID" "TASK C brief (read-only; verified by reading code/logs unless marked UNVERIFIED)
+
+ 1. A/B SCRIPT. New bash under bench/results/2026-12-13-exl3-host-embedding/ab/, following precedent fp16/plain.sh:7 'flock ~/strata-bench.lock bash examples/qwen38-pruned-pinned.sh' and plan.md:150
+ 'Serialized with flock ~/strata-bench.lock, fresh process per run, 5 runs each arm, medians reported'. Hold one flock for whole script (CONTINUE.md:33: 'Keep GPU runs serialized. Scripts with their
+ own flock must be invoked without a second outer lock'); interleave arms ABBA (plain.sh alternates 0/1) to blunt slow/fast regime (CONTINUE.md:51, ~31% variability). Per run: fresh serve process via
+ config.sh (see 2), poll GET /health (serve/server.py:7), POST one fixed prompt/request, kill server, append one CSV row. Outputs: ab/results.csv; ab/{vram,host}-{1..5}.serve.log + .engine.log
+ (per-run cfg log path; serve appends, server.py:809 open(log,'a'), so unique name per run); archived ab/{vram,host}.json templates.
+ Parse exactly (quoted, verified):
+ - slots+VRAM free: control.log:23 'EXL3 expert cache auto: 9.16 GiB free -> 121 slots/layer'; database-1a.log:24 '...8.57 GiB free -> 113 slots/layer' (note: database-1a.log is in verification/, NOT
+ fp16/ — task path correction). Corroborate :25/:26 'EXL3 expert stream ready (121 slots/layer, 8.51 GiB device;...17.81 GiB pinned RAM)'.
+ - decode: control.log:39 'decode 1 tokens in 27.9 ms -> 35.83 tok/s' (1-token control — too short; require 256-token runs like database-1a.log:62 'decode 256 tokens in 3259.0 ms -> 78.55 tok/s').
+ - spec arm: database-1a.log:52 'speculation 90 rounds of 6, drafts accepted 165 of 334 (0.494), 2.83 tokens per round'.
+ - NOT in either log (verified grep): cache hit rate and callback ms/output. They exist only in serve mode: generate.cpp:16742 'strata serve: decode expert cache hit rate: %.1f%% (%lld hits / %lld
+ lookups)' and :1199-1206 profile_request 'callback %.3f ms = ... ms/call', gated by STRATA_EXL3_PROF=1 (:1617-1622). So set STRATA_EXL3_PROF=1 identically in BOTH arms (instrumentation, not
+ treatment; pool-plan.md:27 warns PROF may perturb — record it). Fallback proxy in --stats logs only: 'token graph wait for rings...pool...ms/token' (control:45, database:68) — label derived, never
+ 'callback'.
+
+ 2. PASSING THE VARIABLE — temp copy safer. Copy qwen38-pruned.json to ab/{vram,host}.json, python-edit only env.STRATA_EXL3_EMB (json 'env' block :44-61) plus per-run log; assert diff between
+ templates touches nothing else. Why not edit live json: config.sh:29 defaults cfg to \$root/qwen38-pruned.json; STRATA_REGEN=1 (:50) regenerates it from pinned dump (:64-91) and STRATA_EXL3_EMB is
+ not a listed knob (:70-73), so edits are silently lost; serve child_env (server.py:3074-3075) applies cfg env OVER os.environ, so a shell-exported var loses to a stale cfg key. In-place edit needs
+ backup+trap restore+sha256 verify and risks a concurrent serve reading host mid-bench. Baseline-template fix needed in BOTH copies (verified current json: --expert-cache 105, --prefill 8192) to
+ match plan.md:155 arms: --expert-cache auto, --prefill 256, DFlash2 on. CRITICAL: stock json :2-3,:67 exe/cwd/log point at Strata-EXL3-clean (original) — temp copies MUST rewrite exe/cwd/log (and
+ root-prefixed paths) to this embhost copy before launch. Launch: STRATA_CONFIG=\$tmp HOST=127.0.0.1 ./examples/qwen38-pruned-config.sh (config.sh:41-44 --config; :50 uses existing file when
+ STRATA_REGEN unset; :156 default host 0.0.0.0 must be overridden).
+
+ 3. DOCS. Put it in docs/EXL3.md under '## Running the model' (:275), after the expert-cache paragraph/table :289-299 ('auto (315 slots/layer, 26.3 GiB)'), before 'The prefill is the same reads'
+ (:307). Content: STRATA_EXL3_EMB=auto|host|vram opt-in, 1184 MiB freed ≈808 slots/16.8 per layer (plan.md:34), +1.16 GiB pinned RAM (plan:121,132), fallback when pinning/alias refused (plan:128),
+ vram=default byte-identical. NO speed claim until A/B medians exist. docs/DETAILS.md: zero EXL3 hits (verified grep) — no section justified now; add only a one-line pointer when/if default flips,
+ since AGENTS.md:23 calls DETAILS the all-settings doc. AGENTS.md demands (:19,:27-28): 'plain words, measured numbers with what they were measured on, no claims without a measurement'; 'A new
+ feature is opt-in, and the default path stays byte-identical'; 'Change a default only where you measured it faster, and show the numbers with what they were measured on' — plan.md:160 agrees: flip
+ in a separate change.
+
+ 4. ACCEPTANCE (from CSV alone). Columns: run,arm,decode_tok_s,slots_per_layer,vram_free_gib,hit_rate_pct,callback_ms,accepted_per_token,ids_sha256,exit. PASS iff: (a) exactly 10 rows, 5/arm, exit=0,
+ no empty metrics; (b) template diff = only env.STRATA_EXL3_EMB (script asserts, echoes diff); (c) median slots_host-median slots_vram >=14 (plan gate4 ~16, plan.md:143-144); (d) plan.md:159: median
+ decode host >= vram (not slower) AND median hit_rate host > vram strictly; (e) SPEC=0: ids_sha256 identical across arms (plan.md:139-140); spec arm reports accepted/token.
+
+ 5. GUARDRAILS. One flock whole script; fresh process/run; HOST=127.0.0.1 (AGENTS.md: 'Never expose beyond 127.0.0.1 without --api-key'); trap-kill server; all writes only under copy's
+ bench/results/2026-12-13-exl3-host-embedding/ab/ + mktemp cfg; pre-launch assert no 'Strata-EXL3-clean' string in cfg exe/cwd/log.
+
+ UNVERIFIED: STRATA_EXL3_EMB not implemented yet (grep: only plan.md/agents mention it); proposed host-line text plan.md:115 untested; whether PROF perturbs decode on this path."
+
+ {"started":true,"status":"working","turn":0}
+
+ Took 0.2s
+
+
+
+ TASK C brief (read-only; verified by reading code/logs unless marked UNVERIFIED)
+
+ 1. A/B SCRIPT. New bash under bench/results/2026-12-13-exl3-host-embedding/ab/, following precedent fp16/plain.sh:7 'flock ~/strata-bench.lock bash examples/qwen38-pruned-pinned.sh' and plan.md:150
+    'Serialized with flock ~/strata-bench.lock, fresh process per run, 5 runs each arm, medians reported'. Hold one flock for whole script (CONTINUE.md:33: 'Keep GPU runs serialized. Scripts with
+    their own flock must be invoked without a second outer lock'); interleave arms ABBA (plain.sh alternates 0/1) to blunt slow/fast regime (CONTINUE.md:51, ~31% variability). Per run: fresh serve
+    process via config.sh (see 2), poll GET /health (serve/server.py:7), POST one fixed prompt/request, kill server, append one CSV row. Outputs: ab/results.csv; ab/{vram,host}-{1..5}.serve.log +
+    .engine.log (per-run cfg log path; serve appends, server.py:809 open(log,'a'), so unique name per run); archived ab/{vram,host}.json templates.
+    Parse exactly (quoted, verified):
+ - slots+VRAM free: control.log:23 'EXL3 expert cache auto: 9.16 GiB free -> 121 slots/layer'; database-1a.log:24 '...8.57 GiB free -> 113 slots/layer' (note: database-1a.log is in verification/, NOT
+   fp16/ — task path correction). Corroborate :25/:26 'EXL3 expert stream ready (121 slots/layer, 8.51 GiB device;...17.81 GiB pinned RAM)'.
+ - decode: control.log:39 'decode 1 tokens in 27.9 ms -> 35.83 tok/s' (1-token control — too short; require 256-token runs like database-1a.log:62 'decode 256 tokens in 3259.0 ms -> 78.55 tok/s').
+ - spec arm: database-1a.log:52 'speculation 90 rounds of 6, drafts accepted 165 of 334 (0.494), 2.83 tokens per round'.
+ - NOT in either log (verified grep): cache hit rate and callback ms/output. They exist only in serve mode: generate.cpp:16742 'strata serve: decode expert cache hit rate: %.1f%% (%lld hits / %lld
+   lookups)' and :1199-1206 profile_request 'callback %.3f ms = ... ms/call', gated by STRATA_EXL3_PROF=1 (:1617-1622). So set STRATA_EXL3_PROF=1 identically in BOTH arms (instrumentation, not
+   treatment; pool-plan.md:27 warns PROF may perturb — record it). Fallback proxy in --stats logs only: 'token graph wait for rings...pool...ms/token' (control:45, database:68) — label derived, never
+   'callback'.
+
+ 2. PASSING THE VARIABLE — temp copy safer. Copy qwen38-pruned.json to ab/{vram,host}.json, python-edit only env.STRATA_EXL3_EMB (json 'env' block :44-61) plus per-run log; assert diff between
+    templates touches nothing else. Why not edit live json: config.sh:29 defaults cfg to root/qwen38-pruned.json; STRATA_REGEN = 1 (:50) regenerates it from pinned dump (:64-91) and STRATA_EXL3_EMB
+    is not a listed knob (:70-73), so edits are silently lost; serve childₑnv (server.py:3074-3075) applies cfg env OVER os.environ, so a shell-exported var loses to a stale cfg key. In-place edit
+    needs backup+trap restore+sha256 verify and risks a concurrent serve reading host mid-bench. Baseline-template fix needed in BOTH copies (verified current json: --expert-cache 105, --prefill
+    8192) to match plan.md:155 arms: --expert-cache auto, --prefill 256, DFlash2 on. CRITICAL: stock json :2-3,:67 exe/cwd/log point at Strata-EXL3-clean (original) — temp copies MUST rewrite
+    exe/cwd/log (and root-prefixed paths) to this embhost copy before launch. Launch: STRATA_CONFIG =tmp HOST=127.0.0.1 ./examples/qwen38-pruned-config.sh (config.sh:41-44 --config; :50 uses existing
+    file when STRATA_REGEN unset; :156 default host 0.0.0.0 must be overridden).
+
+ 3. DOCS. Put it in docs/EXL3.md under '## Running the model' (:275), after the expert-cache paragraph/table :289-299 ('auto (315 slots/layer, 26.3 GiB)'), before 'The prefill is the same reads'
+    (:307). Content: STRATA_EXL3_EMB=auto|host|vram opt-in, 1184 MiB freed ≈808 slots/16.8 per layer (plan.md:34), +1.16 GiB pinned RAM (plan:121,132), fallback when pinning/alias refused (plan:128),
+    vram=default byte-identical. NO speed claim until A/B medians exist. docs/DETAILS.md: zero EXL3 hits (verified grep) — no section justified now; add only a one-line pointer when/if default flips,
+    since AGENTS.md:23 calls DETAILS the all-settings doc. AGENTS.md demands (:19,:27-28): 'plain words, measured numbers with what they were measured on, no claims without a measurement'; 'A new
+    feature is opt-in, and the default path stays byte-identical'; 'Change a default only where you measured it faster, and show the numbers with what they were measured on' — plan.md:160 agrees:
+    flip in a separate change.
+
+ 4. ACCEPTANCE (from CSV alone). Columns: run,arm,decode_tok_s,slots_per_layer,vram_free_gib,hit_rate_pct,callback_ms,accepted_per_token,ids_sha256,exit. PASS iff: (a) exactly 10 rows, 5/arm, exit=0,
+    no empty metrics; (b) template diff = only env.STRATA_EXL3_EMB (script asserts, echoes diff); (c) median slots_host-median slots_vram >=14 (plan gate4 ~16, plan.md:143-144); (d) plan.md:159:
+    median decode host >= vram (not slower) AND median hit_rate host > vram strictly; (e) SPEC=0: ids_sha256 identical across arms (plan.md:139-140); spec arm reports accepted/token.
+
+ 5. GUARDRAILS. One flock whole script; fresh process/run; HOST=127.0.0.1 (AGENTS.md: 'Never expose beyond 127.0.0.1 without --api-key'); trap-kill server; all writes only under copy's
+    bench/results/2026-12-13-exl3-host-embedding/ab/ + mktemp cfg; pre-launch assert no 'Strata-EXL3-clean' string in cfg exe/cwd/log.
+
+ UNVERIFIED: STRATA_EXL3_EMB not implemented yet (grep: only plan.md/agents mention it); proposed host-line text plan.md:115 untested; whether PROF perturbs decode on this path.
+
+
+ Task C brief sent via hc send $HC_TERMINAL_ID (t4k). No files edited, no builds or model runs started.
+
+ Observational memory: 2 repeated notices this run — observer skipping inferzero/qwen3.6-35b-a3b-mtp (cooldown — details in cooldown log) (×40); observer skipped — all candidates failed
+ (sessionFallback disabled, won't use main model) (×20)
+
+   Prompt Enhancer  anthropic/claude-opus-5-5 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/run/media/system/BigDrive/Strata/Strata-EXL3-embhost (amd-exl3-community)
+↑49k ↓11k R1.4M CH95.6% $0.016 (sub) 7.2%/1.0M (auto)                                                                                                                        (meta) muse-ember-1.1 • max
+bh O▕████████▏ P▕░░░░░░░░▏ X▕█░░░░░░░▏ ⠏ [observer] herdr 0.9.5

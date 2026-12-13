@@ -1,0 +1,21 @@
+TASK C - IMPLEMENT (scoped; you own the change).
+
+PROJECT: /run/media/system/BigDrive/Strata/Strata-EXL3-embhost (a COPY). Never read-modify-write anything under /run/media/system/BigDrive/Strata/Strata-EXL3-clean - that is the user's original tree.
+
+READ FIRST: bench/results/2026-12-13-exl3-host-embedding/agents/coordinator-notes.md, then plan.md (especially "Measurement protocol" and "Correctness gates"), then the researcher brief you are implementing: bench/results/2026-12-13-exl3-host-embedding/agents/taskC-researcher.txt - the coordinator checked its anchors and they are correct.
+
+WHAT TO BUILD - two deliverables, nothing else:
+
+1. A/B harness under bench/results/2026-12-13-exl3-host-embedding/ab/ (new directory):
+   - One bash script (name it ab.sh) that runs 5 runs per arm, arms interleaved ABBA (the machine has a documented slow/fast regime, CONTINUE.md:51, ~31% spread), each run a fresh server process, the whole script holding one flock on ~/strata-bench.lock (no second outer lock).
+   - Each run launches the pinned preset through examples/qwen38-pruned-config.sh with STRATA_CONFIG pointing at a per-run copy of qwen38-pruned.json. The two arm templates must differ ONLY in env.STRATA_EXL3_EMB (vram|host) plus the per-run log path and must otherwise match plan.md:155 arms: --expert-cache auto, --prefill 256, DFlash2 on. The coordinator has already rewritten the copy's qwen38-pruned.json (exe/cwd/log/tokenizer) to point at the copy - keep that property in every generated template and assert it.
+   - STRATA_EXL3_PROF=1 in BOTH arms (it is instrumentation needed for hit rate and callback ms, not the treatment) and record that it perturbs in the CSV.
+   - A fixed 256-token request on a fixed prompt, HOST=127.0.0.1, server stopped after the run.
+   - Parse, per run, from the per-run engine log: the slots/layer and free-VRAM line, the expert-stream-ready corroboration line, the decode tokens/s line, the spec line when spec is on; and from the serve log when profiling is on: the expert cache hit rate line and the callback ms line. Quote these lines verbatim in the script's parse patterns (they are in the researcher brief).
+   - results.csv with columns: run,arm,decode_tok_s,slots_per_layer,vram_free_gib,hit_rate_pct,callback_ms,accepted_per_token,ids_sha256,exit - plus a README.md in ab/ describing the arms, how to run it, and the acceptance criteria (researcher brief item 4).
+   - A --dry-run mode that prints the exact commands and the template diff without launching anything, and a template-diff assertion that fails if anything except env.STRATA_EXL3_EMB and the log path differs.
+2. The docs paragraph, in docs/EXL3.md, under the section the researcher identified ("## Running the model", after the expert-cache discussion): STRATA_EXL3_EMB=auto|host|vram, what it does (1184 MiB of token embedding in pinned host RAM, one row per token over PCIe), the freed VRAM in slots (~808 slots, ~16.8 slots/layer at 1.50 MiB per slot measured on the RX 9070), the extra ~1.16 GiB of pinned RAM, the VRAM fallback when pinning or the device alias is refused, that vram is the default and byte-identical to today, and that the default flips only with the A/B numbers. NO speed claim - the harness has not run. Match the file's voice; plain words, numbers with what they were measured on, per AGENTS.md.
+
+RULES: do not run the benchmark, do not launch any model, do not run ninja or cmake (the coordinator's build holds the lock). `bash -n` and `--dry-run` are your verification. Do not start subagents. Keep the change small; no unrelated edits or reformatting.
+
+REPORT (via hc send): files created/changed, the exact parse patterns you used, the --dry-run output summary, and anything you could not verify without the GPU. Under 400 words.

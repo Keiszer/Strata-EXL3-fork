@@ -1,0 +1,17 @@
+TASK B (research only, you are the researcher of a plan written by the coordinator).
+
+PROJECT: /run/media/system/BigDrive/Strata/Strata-EXL3-embhost - a COPY of the user's tree. Never touch or build /run/media/system/BigDrive/Strata/Strata-EXL3-clean (the original). Work only inside the copy; you are read-only anyway.
+
+Read first: AGENTS.md, then bench/results/2026-12-13-exl3-host-embedding/plan.md (the plan), then the code.
+
+TASK B is the row-parity correctness gate of that plan ("Correctness gates", item 1): a test proving the host-RAM token-embedding gather returns byte-identical rows to the VRAM gather.
+
+Deliver a numbered brief that pins down:
+
+1. Which existing parity test to model it on (src/kernels/native_expert_parity.cpp; note its #290 case covers iq_embed_rows on a BF16 table), how parity tests are wired: the CMake target(s), which option gates them (STRATA_BUILD_TESTS is OFF in this build folder, so say exactly what a reviewer must pass to build the test target), and how existing tests locate a model directory (env var? argv?).
+2. Exactly which two gathers must be compared for this engine: the canonical path in src/core/layer.cpp embed_row() (the WeightKind::Bf16InF32 branch, around 1257-1300) versus the host-table path (NativeEmbed::gather_one / iq_embed_rows in src/kernels/iq_kernels.cu). State whether the comparison is over the float output buffer and whether it can be bit-exact, quoting the kernels.
+3. The smallest test design that needs the real checkpoint (../models/qwen38-flash-next-coder-pruned-exl3-2.5bpw): random ids, N rows, compare buffers, plus a negative check that a wrong row width is refused. Give the recommended file path, the CMake snippet, and the exact command line a reviewer runs.
+4. Whether anything is checkable WITHOUT the checkpoint or a GPU (a row-bytes/layout check), since a CPU-only smoke test is worth having.
+5. Pitfalls to state in the test: device ids versus host ids, the n_vocab padding above the tokenizer's 248320 ids, zero rows for invalid ids, F16 versus BF16.
+
+Do not edit files, do not run ninja/cmake (the coordinator holds the build lock). Keep the report under 700 words.

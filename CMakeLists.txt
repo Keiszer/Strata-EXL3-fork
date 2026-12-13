@@ -2134,7 +2134,7 @@ if(STRATA_NATIVE_EXPERTS)
   if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_executable(native_expert_parity src/kernels/native_expert_parity.cpp)
     target_include_directories(native_expert_parity PRIVATE ${_strata_gpu_include_directories})
-    target_link_libraries(native_expert_parity PRIVATE strata_kernels strata_kernels_cpu strata_artifact ${_strata_gpu_runtime_target})
+    target_link_libraries(native_expert_parity PRIVATE strata_kernels strata_kernels_cpu strata_artifact strata_engine ${_strata_gpu_runtime_target})
     add_executable(native_expert_bench src/kernels/native_expert_bench.cpp)
     target_include_directories(native_expert_bench PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(native_expert_bench PRIVATE strata_kernels strata_kernels_cpu strata_artifact ${_strata_gpu_runtime_target})
@@ -2168,6 +2168,13 @@ if(STRATA_NATIVE_EXPERTS)
       add_test(NAME native_expert_parity_q5_1_min COMMAND native_expert_parity --q5_1-min)
       # #290: the BF16 token embedding (--embd-gguf) gathered and dequantized bit for bit
       add_test(NAME native_expert_parity_bf16_embd COMMAND native_expert_parity --bf16-embd)
+    endif()
+    # EXL3 host-embedding row parity (plan correctness gate 1): outside the CUDA-only gate above so it also
+    # runs on HIP; needs the checkpoint, so it registers only when its directory is given
+    set(STRATA_EXL3_EMBD_DIR "" CACHE PATH "EXL3 checkpoint directory for native_expert_parity_exl3_embd_row (empty: not registered)")
+    if(STRATA_BUILD_TESTS AND STRATA_EXL3_EMBD_DIR)
+      add_test(NAME native_expert_parity_exl3_embd_row COMMAND native_expert_parity --exl3-embd-row-parity ${STRATA_EXL3_EMBD_DIR})
+      set_tests_properties(native_expert_parity_exl3_embd_row PROPERTIES TIMEOUT 600)
     endif()
   endif()
   # #296's real-weight checks (OrcaRouter Q4_K_S files; docs/ORCA_Q4_K_S.md) - test programs, not part of a release

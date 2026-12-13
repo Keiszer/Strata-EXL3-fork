@@ -1,0 +1,24 @@
+TASK B - IMPLEMENT (scoped; you own the change).
+
+PROJECT: /run/media/system/BigDrive/Strata/Strata-EXL3-embhost (a COPY). Never read-modify-write anything under /run/media/system/BigDrive/Strata/Strata-EXL3-clean - that is the user's original tree.
+
+READ FIRST: bench/results/2026-12-13-exl3-host-embedding/agents/coordinator-notes.md, then .../plan.md ("Correctness gates", item 1), then the researcher brief you are implementing: .../agents/taskB-researcher.txt - the coordinator checked its anchors and they are correct.
+
+CONTEXT: another implementer has just landed the feature under test. `NativeEmbed::load_safetensors(...)` now exists in include/strata/core/native_head.hpp / src/core/native_head.cpp, with `device()`, `row_bytes()`, `type()`, `n_vocab()` and `host_resident()` accessors, and `strata::core::set_native_embed()` selects it. Read that code before writing the test.
+
+WHAT TO BUILD - the row-parity gate, nothing else:
+1. Extend src/kernels/native_expert_parity.cpp with a mode `--exl3-embd-row-parity <model-dir>` and a function in the file's existing style. It must:
+   - resolve model.language_model.embed_tokens.weight across the checkpoint's shards (pattern: src/artifact/exl3_pack.cpp:173-194 plus SafetensorsFile::find/data), assert dtype BF16 and shape {n_vocab, n_embd} with n_vocab*5120 payload bytes for this checkpoint;
+   - upload one canonical device copy and build a WeightTable entry with the public set()/WeightRef API {data=dev, ne0=n_embd, ne1=n_vocab, kind=Bf16InF32};
+   - arm A: set_native_embed(nullptr), gather rows through core::embed_row for a fixed-seed id list (256 random ids plus the edge ids 0, n_vocab-1 and the last added-token ids) into buffer A;
+   - arm B: set_native_embed(&ne) via NativeEmbed::load_safetensors, gather the same ids into buffer B (this takes the host path), and additionally the batched gather_dev into buffer C;
+   - synchronise, copy to host, and memcmp A==B==C, plus compare against host widening of the safetensors bytes (a third reference that catches a common-mode kernel bug). Print a one-line PASS/FAIL with the first differing row and column index.
+   - negative checks that must be refused before any allocation: n_embd not a multiple of 256, n_vocab wrong, and a non-BF16 dtype (synthesise it if needed). Restore set_native_embed(nullptr) at the end and free everything.
+2. A CPU-only mode that needs no GPU and no checkpoint: `--exl3-embd-layout <model-dir>` asserting the safetensors header only (BF16, {n_vocab, n_embd}, payload bytes) plus iq_row_bytes(30, n_embd) == n_embd*2 and embed_type_supported(30). This is the smoke test a reviewer can run first.
+3. CMakeLists.txt: make the test target link what it needs (embed_row lives in strata_engine - check the target graph; add target_link_libraries accordingly) and register the new case in ctest with a TIMEOUT, OUTSIDE the CUDA-only gate so it runs on this HIP tree. Keep the existing registrations and gates intact.
+
+BUILD POLICY: do NOT run ninja and do NOT reconfigure build-hip (the coordinator's build currently owns the flock, and enabling STRATA_BUILD_TESTS would disturb the shared cache). Your verification is: `bash -n` is not applicable; re-read the code against the anchors, and check that every symbol you call exists with that exact signature by grepping the headers. The build of the test target happens in the coordinator's separate tests build folder.
+
+Rules: smallest change that satisfies the task; no unrelated edits; no reformatting; no subagents; no model launches; keep the file's existing test style (its banners, its PASS/FAIL wording, its argument parsing).
+
+REPORT (via hc send): files changed with line ranges, the exact commands a reviewer runs (including the -DSTRATA_BUILD_TESTS=ON configure into a SEPARATE build folder, not build-hip), what each arm proves, and what you could not verify without building. Under 400 words.

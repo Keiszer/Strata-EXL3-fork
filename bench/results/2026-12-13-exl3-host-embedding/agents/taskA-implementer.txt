@@ -1,0 +1,23 @@
+TASK A - IMPLEMENT (scoped; you own the change).
+
+PROJECT: /run/media/system/BigDrive/Strata/Strata-EXL3-embhost (a COPY). Never read-modify-write anything under /run/media/system/BigDrive/Strata/Strata-EXL3-clean - that is the user's original tree.
+
+READ FIRST, in this order:
+1. bench/results/2026-12-13-exl3-host-embedding/agents/coordinator-notes.md (binding constraints)
+2. bench/results/2026-12-13-exl3-host-embedding/plan.md (the design; steps 1-3 are yours)
+3. The researcher brief you are implementing: bench/results/2026-12-13-exl3-host-embedding/agents/taskA-researcher.txt - its file:line anchors were checked by the coordinator and are correct.
+
+WHAT TO BUILD (opt-in, default byte-identical):
+1. NativeEmbed::load_safetensors(shards, n_embd, n_vocab, err) in src/core/native_head.cpp + declaration in include/strata/core/native_head.hpp. It resolves model.language_model.embed_tokens.weight across the checkpoint shards with SafetensorsFile (find() at include/strata/artifact/safetensors.hpp:275, data() at :279), validates shape == {n_vocab, n_embd}, dtype == "BF16", nbytes == n_vocab*n_embd*2, n_embd % 256 == 0, then pins the bytes with the exact cudaHostAlloc(Mapped|Portable) + memcpy + cudaHostGetDevicePointer sequence of the existing load() (including its VRAM fallbacks and their messages). type_ = 30, row_ = n_embd*2.
+2. Accessors on NativeEmbed: device(), row_bytes(), n_vocab() (type() and bytes() already exist). Also add host_resident() if cheap, so the startup line can say where the table ended up.
+3. Exl3Pack::build gains `const std::set<std::string>* skip = nullptr`; honour it in the kGlobal staged loop (src/artifact/exl3_pack.cpp, right after the build() prologue). Pass the same skip set from all three build call sites in src/program/generate.cpp (about 4369, 4849, 10912) - every stage/peer build must skip it, because kGlobal is added regardless of the layer range.
+4. Wire the policy in src/program/generate.cpp: Options field, `--embd-host` / `--embd-vram` flags, STRATA_EXL3_EMB env via strata::core::exl3_env (include/strata/core/exl3_flags.hpp:20), values auto|host|vram (anything else: message + return 2). Default with nothing set = vram = today's behaviour. Resolve `auto` as host when n_vocab*n_embd*2 >= STRATA_EXL3_EMB_MIN_MIB (default 128) MiB, else vram. Load the table right after the native_pack block and BEFORE the weight build at 4369, call set_native_embed() before that build, and pass the skip set to the builds. Print exactly one line, in the neighbouring style:
+   strata generate: EXL3 token embedding 1184 MiB in pinned host RAM (freed for the expert cache); STRATA_EXL3_EMB=vram keeps it in VRAM
+   (and say "in VRAM" when the pinned allocation fell back).
+5. Do not touch: the native GGUF pack path, --embd-gguf, --keep-canonical (if keep-canonical is set, behave exactly as today: no host load, skip = nullptr), and anything reachable with STRATA_EXL3_EMB unset.
+
+BUILD POLICY (important): do NOT run ninja or cmake. The coordinator's warm build of this tree currently holds the flock, and a second build must not race it. Write the code, re-read it, and report. Your verification step is a careful self-review against the anchors - the build is run in the next step by the coordinator.
+
+Rules: smallest change that satisfies the task; no unrelated edits; no reformatting; keep the house comment style (what it does, what was measured, opt-in switch). Do not start subagents. Do not launch any model.
+
+REPORT (via hc send): files changed with line ranges, how each of the 5 items above is satisfied, anything you could not verify without building, and any place you deviated from this text and why. Under 400 words.

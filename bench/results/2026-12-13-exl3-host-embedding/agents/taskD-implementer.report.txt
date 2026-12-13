@@ -1,0 +1,120 @@
+ ... (1 earlier lines, ctrl+o to expand)
+
+ WARNCOUNT 23
+
+ ctx_search({queries:["python3 -c \"\nls=open('/tmp/embhost-build-df2.log',errors='replace').read().splitlines()\nprint('\\n'.join(ls[-8:]))\nprint('WARNCOUNT', sum('warning:' in l for l in ls))\nfor
+ l in ls:\n    if 'dflash2.cpp:' in l and 'warning' in l: print(l)\n\"","2 3 30"], source:"s20"}) searches the whole output (5006 B).
+
+ Took 0.0s
+
+
+
+ $ python3 -c "
+ ls=open('/tmp/embhost-build-df2.log',errors='replace').read().splitlines()
+ hits=[l for l in ls if 'dflash2.cpp:5' in l or 'dflash2.cpp:6' in l]
+ print('HITS',hits[:5])
+ print('LAST',ls[-1])
+ "
+
+ HITS []
+ LAST [3/4] Linking HIP executable strata
+
+ Took 0.0s
+
+
+
+ $ /tmp/embhost-build.sh strata > /tmp/embhost-build-df2b.log 2>&1; echo EXIT=$? (timeout 600s)
+
+ EXIT=0
+
+ Took 0.0s
+
+
+ Build passes (EXIT=0, no warnings on the changed lines). Getting exact line ranges for the report.
+
+
+ $ python3 -c "
+ ls=pathlib.Path('src/core/dflash2.cpp').read_text().splitlines() if False else open('src/core/dflash2.cpp').read().splitlines()
+ for i in range(518,540): print(i+1,ls[i][:80])
+ print('...')
+ for i in range(695,701): print(i+1,ls[i][:80])
+ "
+
+ ... (24 earlier lines, ctrl+o to expand)
+ 697         // embd_ may be the mapped host table bound above (STRATA_EXL3_EMB=host)
+ 698         // exactly the contiguous layout this gather reads, through the device a
+ 699         strata::kernels::exl3_embed_gather_rows(embd_, N_, embd_vocab_, embd_bf1
+ 700         df2_rms(h_, f32("layers.0.input_layernorm.weight"), xn_, B, N_, eps_, cs
+ 701         for (int l = 0; l < L_; ++l) {
+
+ Took 0.0s
+
+
+
+ $ printenv HC_TERMINAL_ID; which hc; hc --help 2>&1 | head -n 20
+
+ ... (17 earlier lines, ctrl+o to expand)
+   keep <t> [--off]            recover lost terminals in place (also run --keep)
+                               signal death recovers too; streams end on loss, reattach
+
+ Talk to programs
+   send <t> <text>             paste text and press enter
+
+ Took 0.0s
+
+
+ Resolving conflicting routing instructions by prioritizing the explicit header directive to send the report to t4c instead of self.
+
+ Verifying the second bind path and build result, and noting an out-of-scope mtp check for later follow-up.
+
+
+ $ python3 << 'PY'
+ import subprocess
+ msg = """DONE Task D (plan step 4). Diff only src/core/dflash2.cpp: bind fallback lines 520-538, gather comment lines 697-698 (call unchanged, now line 699).
+
+ VRAM path byte-identical: wt.find checked first; a usable BF16/F16 entry takes the else branch with the identical assignments (data, ne1, bf16 flag), identical ne0!=N_ width error, and the unchanged
+ coverage checks after it (embd_vocab_>=vocab_, mask_token_<embd_vocab_). Fallback runs only when the entry is absent/null/wrong kind.
+
+ Host bind: ne=native_embed(), requires device()!=nullptr, type()==30 (BF16), row_bytes()/2==N_ and row_bytes()==(size_t)N_*2; then embd_=(const uint16_t*)ne->device(), embd_bf16_=true,
+ embd_vocab_=ne->n_vocab(). Non-BF16 or wrong-width or absent native table: bind fails with the combined error (target table missing/not-16-bit AND no usable native embedding set), as before. Gather
+ needs no change: contiguous BF16 rows of N_*2 bytes via the device alias (mapped host or VRAM fallback) is exactly the layout read; commented at the gather site.
+
+ Second bind path: none for DFlash2. Single df2 object; serve (generate.cpp:11352) and CLI (:17408) both call Dflash2Drafter::bind. slot_mtp (:11374) is the per-slot MtpDrafter; its bind
+ (mtp.cpp:661) checks the output head only, never token_embd - a different drafter, untouched per scope. Flag (separate, out of scope): mtp.cpp:905 record_front still requires the wt entry before its
+ native_embed check.
+
+ Build: /tmp/embhost-build.sh strata PASS (exit 0, relinked strata; no warnings on changed lines). No model launched, no A/B run."""
+ r = subprocess.run(["hc","send","t4c",msg], capture_output=True, text=True)
+ print("hc exit", r.returncode)
+ print(r.stdout[-500:], r.stderr[-500:])
+ PY
+
+ hc exit 0
+ {"started":true,"status":"done","turn":30}
+
+ Took 0.3s
+
+
+ Done and reported to t4c via hc send.
+
+ Change (only src/core/dflash2.cpp):
+ - Bind fallback at lines 520–538: VRAM path checked first and unchanged; only when token_embd.weight is absent/unusable does it try native_embed(), requiring type()==30 (BF16), row_bytes()/2 == N_,
+   and row_bytes() == N_*2, then binds embd_ to the device alias. Otherwise it fails with the combined “missing/not-16-bit table and no usable native embedding” error. Coverage (vocab_, mask_token_)
+   and width checks unchanged.
+ - Comment at the gather (lines 697–698, call at 699 unchanged) noting the mapped-alias layout is exactly what exl3_embed_gather_rows reads.
+
+ Second bind path: none for DFlash2 — the single df2 object is bound at both serve (generate.cpp:11352) and CLI (:17408) through the same function. slot_mtp is the separate MtpDrafter (its bind
+ checks only the output head); flagged in the report that mtp.cpp:905 still guards on the wt entry before its native_embed check — outside this task’s scope.
+
+ Build: /tmp/embhost-build.sh strata — PASS (exit 0, linked; no warnings on changed lines). No model launched.
+
+ Observational memory: 2 repeated notices this run — observer skipping inferzero/qwen3.6-35b-a3b-mtp (cooldown — details in cooldown log) (×62); observer skipped — all candidates failed
+ (sessionFallback disabled, won't use main model) (×31)
+
+   Prompt Enhancer  anthropic/claude-opus-5-5 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/run/media/system/BigDrive/Strata/Strata-EXL3-embhost (amd-exl3-community)
+↑40k ↓15k R1.6M CH98.1% $0.018 (sub) 6.4%/1.0M (auto)                                                                                                                        (meta) muse-ember-1.1 • max
+bh O▕████████▏ P▕░░░░░░░░▏ X▕█░░░░░░░▏ herdr 0.9.5

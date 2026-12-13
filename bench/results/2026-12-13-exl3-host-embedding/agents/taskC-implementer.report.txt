@@ -1,0 +1,120 @@
+ "; ls bench/results/2026-12-13-exl3-host-embedding/ab/
+
+ ... (8 earlier lines, ctrl+o to expand)
+   +  "log": "/run/media/system/BigDrive/Strata/Strata-EXL3-embhost/bench/results/2026-12-13-exl3-host-embedding/ab/host.engine.log"
+ has clean path: False
+ results.csv exists: False
+ ab.sh
+ README.md
+
+ Took 0.1s
+
+
+ Dry-run passes: 10 ABBA runs, diff only in EMB + log. Testing the parse patterns against the real verification logs.
+
+
+ $ python3 - <<'PY'
+ import re
+ def grab(path, pat):
+     m=None
+     for line in open(path, errors='replace'):
+         mm=re.search(pat,line)
+         if mm: m=mm.groups()
+     return m
+ ctl='bench/results/2026-12-12-qwen38-pruned-rx9070/verification/fp16/control.log'
+ db='bench/results/2026-12-12-qwen38-pruned-rx9070/verification/database-1a.log'
+ slots=r'EXL3 expert cache auto: ([0-9.]+) GiB free -> ([0-9]+) slots/layer'
+ ready=r'EXL3 expert stream ready \(([0-9]+) slots/layer,'
+ dec=r'^decode\s+256 tokens in [0-9.]+ ms\s*->\s*([0-9.]+) tok/s'
+ spec=r'^speculation\s+[0-9]+ rounds of [0-9]+, drafts accepted ([0-9]+) of [0-9]+'
+ srv=r'generated in [0-9.]+ ms \(([0-9.]+) tok/s\), drafts accepted ([0-9]+) of [0-9]+'
+ hit=r'decode expert cache hit rate: ([0-9.]+)%'
+ cb=r'strata EXL3 request profile:.*callback ([0-9.]+) ms = launch'
+ print('control slots/free:', grab(ctl,slots), 'ready:', grab(ctl,ready))
+ print('database slots/free:', grab(db,slots), 'ready:', grab(db,ready), 'decode:', grab(db,dec), 'spec:', grab(db,spec))
+ print('serve-line absent in generate logs (expected):', grab(db,srv))
+ # synthetic serve lines from generate.cpp formats
+ srvline='strata serve: prompt 37 tokens = 0 reused + 37 read in 500 ms (74.0 tok/s), 256 generated in 3259 ms (78.6 tok/s), drafts accepted 165 of 334, 0 checkpoints\n'
+ print('synthetic serve decode/accepted:', re.search(srv,srvline).groups())
+ print('synthetic hit:', re.search(hit,'strata serve: decode expert cache hit rate: 92.5% (12345 hits / 13344 lookups)\n').groups())
+ print('synthetic callback:', re.search(cb,'strata EXL3 request profile: 100 callbacks, 100 primary calls, 12288 routes, 0 peer routes (0.00%); callback 8.652 ms = launch 0.100 + primary 5.000 +
+ finish 3.000 + other 0.552 ms/call (inclusive host spans)\n').groups())
+ PY
+ grep -m1 "run 1" /tmp/ab-dry.txt; grep -m1 "qwen38-pruned-config" /tmp/ab-dry.txt; git status --short bench/results/2026-12-13-exl3-host-embedding/ab docs/EXL3.md
+
+ ... (6 earlier lines, ctrl+o to expand)
+ --- run 1 arm=vram ---
+   STRATA_CONFIG=/tmp/strata-ab.EUfo0d/vram-1.json STRATA_REGEN=0 HOST=127.0.0.1 PORT=8085 /run/media/system/BigDrive/Strata/Strata-EXL3-embhost/examples/qwen38-pruned-config.sh
+ >/run/media/system/BigDrive/Strata/Strata-EXL3-embhost/bench/results/2026-12-13-exl3-host-embedding/ab/vram-1.serve.log 2>&1 &
+  M docs/EXL3.md
+ ?? bench/results/2026-12-13-exl3-host-embedding/ab/
+
+ Took 0.0s
+
+
+
+ $ grep -n "STRATA_EXL3_EMB=host\|1,184 MiB is about 808\|16.8 per layer\|byte-identical to not having" docs/EXL3.md; grep -c "flock" bench/results/2026-12-13-exl3-host-embedding/ab/ab.sh; grep -n
+ "exec 9>\|flock 9" bench/results/2026-12-13-exl3-host-embedding/ab/ab.sh
+
+ ... (2 earlier lines, ctrl+o to expand)
+ 305:slot), 1,184 MiB is about 808 more slots, roughly 16.8 per layer. If pinning or the device alias is refused,
+ 307:`STRATA_EXL3_EMB=vram`, the path is byte-identical to not having the variable; `--embd-host` / `--embd-vram`
+ 5
+ 150:exec 9>"$HOME/strata-bench.lock"
+ 151:flock 9
+
+ Took 0.0s
+
+
+
+ $ hc send "$HC_TERMINAL_ID" "TASK C done. Files: created ab/ab.sh (executable: 5 runs/arm, ABBA vram,host,host,vram..., fresh server/run via examples/qwen38-pruned-config.sh, HOST=127.0.0.1, one
+ flock ~/strata-bench.lock held whole script, per-run STRATA_CONFIG copies, fixed 256-token temp-0 request) and ab/README.md (arms, how-to-run, acceptance a-e from brief item 4). Templates generated
+ from copy's qwen38-pruned.json with --expert-cache auto/--prefill 256 asserted, DFlash2 asserted on, STRATA_EXL3_PROF=1 both arms, exe/cwd/tokenizer/log asserted inside embhost copy and no
+ Strata-EXL3-clean string. Edited docs/EXL3.md:299-310 paragraph under 'Running the model' after expert-cache table (1184MiB pinned host RAM, PCIe row/token, ~808 slots/~16.8/layer at 1.50MiB
+ measured RX9070 9.16GiB->121, +1.16GiB pinned, VRAM fallback, vram/unset default byte-identical, flip only on A/B; no speed claim). Parse patterns (verbatim shapes): 'EXL3 expert cache auto:
+ ([0-9.]+) GiB free -> ([0-9]+) slots/layer'; 'EXL3 expert stream ready \\(([0-9]+) slots/layer,'; generate-mode 'decode 256 tokens in ... ms -> ([0-9.]+) tok/s' + 'speculation ... drafts accepted
+ ([0-9]+) of'; serve-mode fallback 'generated in ... ms \\(([0-9.]+) tok/s\\), drafts accepted ([0-9]+) of' (serve has no generate summary - printf path not used in serve mode); 'decode expert cache
+ hit rate: ([0-9.]+)%'; 'strata EXL3 request profile:.*callback ([0-9.]+) ms = launch'. Hit/callback searched in serve log first, then engine log (engine stderr->cfg log, serve/server.py:809).
+ Verification: bash -n OK; --dry-run exit 0, 10 runs ABBA, template diff exactly env.STRATA_EXL3_EMB+log lines, nothing launched/no results.csv; patterns tested vs real control.log/database-1a.log
+ (121 slots, 78.55 tok/s, 165 accepted) and synthetic serve-format lines. NOT verified without GPU: actual launch/health/request flow, that serve-mode lines land as expected, PROF perturbation size.
+ No benchmark/build/model run; nothing under Strata-EXL3-clean touched."
+
+ {"started":true,"status":"working","turn":0}
+
+ Took 0.2s
+
+
+
+ TASK C done. Files: created ab/ab.sh (executable: 5 runs/arm, ABBA vram,host,host,vram..., fresh server/run via examples/qwen38-pruned-config.sh, HOST=127.0.0.1, one flock ~/strata-bench.lock held
+ whole script, per-run STRATA_CONFIG copies, fixed 256-token temp-0 request) and ab/README.md (arms, how-to-run, acceptance a-e from brief item 4). Templates generated from copy's qwen38-pruned.json
+ with --expert-cache auto/--prefill 256 asserted, DFlash2 asserted on, STRATA_EXL3_PROF=1 both arms, exe/cwd/tokenizer/log asserted inside embhost copy and no Strata-EXL3-clean string. Edited
+ docs/EXL3.md:299-310 paragraph under 'Running the model' after expert-cache table (1184MiB pinned host RAM, PCIe row/token, ~808 slots/~16.8/layer at 1.50MiB measured RX9070 9.16GiB->121, +1.16GiB
+ pinned, VRAM fallback, vram/unset default byte-identical, flip only on A/B; no speed claim). Parse patterns (verbatim shapes): 'EXL3 expert cache auto: ([0-9.]+) GiB free -> ([0-9]+) slots/layer';
+ 'EXL3 expert stream ready \(([0-9]+) slots/layer,'; generate-mode 'decode 256 tokens in ... ms -> ([0-9.]+) tok/s' + 'speculation ... drafts accepted ([0-9]+) of'; serve-mode fallback 'generated in
+ ... ms \(([0-9.]+) tok/s\), drafts accepted ([0-9]+) of' (serve has no generate summary - printf path not used in serve mode); 'decode expert cache hit rate: ([0-9.]+)%'; 'strata EXL3 request
+ profile:.*callback ([0-9.]+) ms = launch'. Hit/callback searched in serve log first, then engine log (engine stderr->cfg log, serve/server.py:809). Verification: bash -n OK; --dry-run exit 0, 10
+ runs ABBA, template diff exactly env.STRATA_EXL3_EMB+log lines, nothing launched/no results.csv; patterns tested vs real control.log/database-1a.log (121 slots, 78.55 tok/s, 165 accepted) and
+ synthetic serve-format lines. NOT verified without GPU: actual launch/health/request flow, that serve-mode lines land as expected, PROF perturbation size. No benchmark/build/model run; nothing under
+ Strata-EXL3-clean touched.
+
+
+ Task C complete and reported via hc send to the coordinator (t4n).
+
+ Deliverables in this copy (Strata-EXL3-embhost):
+ - bench/results/2026-12-13-exl3-host-embedding/ab/ab.sh — ABBA A/B harness, one ~/strata-bench.lock flock, template-diff assertion, --dry-run
+ - bench/results/2026-12-13-exl3-host-embedding/ab/README.md — arms, usage, parse patterns, acceptance criteria
+ - docs/EXL3.md:299 — STRATA_EXL3_EMB paragraph under “Running the model”, no speed claim
+
+ Verified: bash -n clean; --dry-run exits 0 with 10 ABBA runs and a diff limited to env.STRATA_EXL3_EMB + log path; parse patterns checked against the real RX 9070 verification logs. No model, build,
+ or benchmark was launched.
+
+ Observational memory: 2 repeated notices this run — observer skipping inferzero/qwen3.6-35b-a3b-mtp (cooldown — details in cooldown log) (×32); observer skipped — all candidates failed
+ (sessionFallback disabled, won't use main model) (×16)
+
+   Prompt Enhancer  anthropic/claude-opus-5-5 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/run/media/system/BigDrive/Strata/Strata-EXL3-embhost (amd-exl3-community)
+↑54k ↓23k R2.1M CH98.3% $0.026 (sub) 7.7%/1.0M (auto)                                                                                                                        (meta) muse-ember-1.1 • max
+bh O▕████████▏ P▕░░░░░░░░▏ X▕█░░░░░░░▏ herdr 0.9.5

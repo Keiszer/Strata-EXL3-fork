@@ -1,0 +1,18 @@
+TASK D - IMPLEMENT (scoped; you own the change). This is plan step 4 of bench/results/2026-12-13-exl3-host-embedding/plan.md.
+
+PROJECT: /run/media/system/BigDrive/Strata/Strata-EXL3-embhost (a COPY). Never read-modify-write anything under /run/media/system/BigDrive/Strata/Strata-EXL3-clean (the user's original tree).
+
+WHY: the feature already landed - with STRATA_EXL3_EMB=host the EXL3 token embedding is pinned in host RAM and the canonical `token_embd.weight` role is skipped, behind NativeEmbed (include/strata/core/native_head.hpp, src/core/native_head.cpp, with accessors device(), row_bytes(), type(), n_vocab(), host_resident()). Dflash2Drafter::bind (src/core/dflash2.cpp:518-530) still requires the weight-table entry, and a failed bind is FATAL at src/program/generate.cpp:11352-11356 and :17408-17412 (return 1) - so today `STRATA_EXL3_EMB=host` with `--draft dflash2` refuses to start. Fix that.
+
+WHAT TO DO, in src/core/dflash2.cpp (and nothing else unless a bind call site must change):
+1. In Dflash2Drafter::bind, when `wt.find("token_embd.weight")` is absent (or present but unusable) and `strata::core::native_embed()` returns a table, bind to it instead: `embd_ = (const uint16_t*) ne->device(); embd_bf16_ = true; embd_vocab_ = ne->n_vocab();` - only when `ne->type() == 30` (BF16) and `ne->row_bytes() == (size_t) N_ * 2`; otherwise keep today's error, and make that message say both things (the target's table is missing from the weight table AND no usable native embedding is set).
+2. Keep the existing VRAM path FIRST and unchanged: if the weight-table entry is there, use it exactly as today, so the default path is byte-identical.
+3. The gather at src/core/dflash2.cpp:686 (`exl3_embed_gather_rows`) needs no change: a BF16 table with row = n_embd*2 contiguous is exactly the layout it reads, and on a mapped host table the device alias is what `ne->device()` returns. Say that in a comment so the next reader does not "fix" it.
+4. Keep the existing coverage checks: `embd_vocab_ >= vocab_` and `mask_token_ < embd_vocab_`, and the `ne0 == N_` width check (use row_bytes()/2 for the host table).
+5. Check whether the batch/slot drafters bind through the same function or a second path (search for other `bind(` sites of the drafter, e.g. slot_mtp in generate.cpp around 11362) and make sure they get the same treatment or are provably covered.
+
+Do NOT touch: the VRAM path behaviour, STRATA_DF2_VOCAB shortlist logic, the head binding, or anything outside the drafter's embedding bind. No reformatting.
+
+BUILD: run /tmp/embhost-build.sh strata (it takes the flock), and report the result. Do not launch any model, do not run the A/B, do not start subagents.
+
+REPORT (via hc send): the diff in line ranges, how the VRAM path stays byte-identical, what happens on a non-BF16 or wrong-width host table, whether a second bind path existed and how it is covered, and the build result. Under 350 words.

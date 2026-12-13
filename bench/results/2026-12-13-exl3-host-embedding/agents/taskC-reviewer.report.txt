@@ -1,0 +1,120 @@
+
+ Validating per-run config isolation, environment and path assertions, and fallback log parsing for serve mode.
+
+ Assessing silent-empty metric guards, early-return edge cases, and destructive overwrite risks in CSV and logs.
+
+ Recording acceptance criteria gaps and unverified runtime checks for the CSV-only review.
+
+ Flagging a denominator mismatch for early EOS and a zombie-process delay in the server shutdown loop.
+
+ Evaluating template ordering, lockfile behavior, and environment propagation for the shutdown and config paths.
+
+ Recording a narrow FAIL for silent overwrite and row-skip behavior while noting the parse-fail path is correct.
+
+
+ $ grep -n 'assert.*expert-cache\|assert.*dflash2\|assert cfg\[k\]\|Strata-EXL3-clean\|stripped\|template-diff assertion\|accepted_per_token=\|ids_sha=\|parse incomplete\|run counts\|config build
+ failed\|printf.*%s,%s' bench/results/2026-12-13-exl3-host-embedding/ab/ab.sh; grep -n 'ids_sha256.*SHA\|accepted_per_token.*drafts\|compare.*accepted\|spec-on\|separate.*SPEC'
+ bench/results/2026-12-13-exl3-host-embedding/ab/README.md
+
+ ... (17 earlier lines, ctrl+o to expand)
+ 72:`accepted_per_token` is drafts accepted divided by the 256 generated tokens.
+ 73:`ids_sha256` is the SHA-256 of the generated message text.
+ 90:5. This is the spec-on arm, so raw ids may differ between arms (plan gate 3):
+ 91:   compare `accepted_per_token` medians, not just ids. `ids_sha256` is
+ 92:   recorded for the separate `SPEC=0` greedy determinism gate, where the ids
+
+ Took 0.0s
+
+
+
+ $ sed -n '74,86p' bench/results/2026-12-13-exl3-host-embedding/ab/ab.sh; sed -n '238,248p' bench/results/2026-12-13-exl3-host-embedding/ab/ab.sh
+
+ ... (20 earlier lines, ctrl+o to expand)
+     printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
+         "$n" "$arm" "$decode" "$slots" "$vram_free" "$hit" "$callback" \
+         "$accepted_per_token" "$ids_sha" "$run_exit" >>"$CSV"
+     (( run_exit == 0 )) || all_ok=0
+     echo "[ab] run $n arm=$arm done: decode=$decode tok/s slots=$slots/layer free=${vram_free}GiB hit=${hit}% callback=${callback}ms exit=$run_exit"
+
+ Took 0.0s
+
+
+ Summarizing steps to compose a sub-450-word report and send it via the terminal command using an environment variable.
+
+ Triaging defects by severity and noting quoting constraints for the terminal command.
+
+
+ $ hc send "$HC_TERMINAL_ID" "$(cat <<'EOF'
+ TASK C review (read-only; I ran bash -n and --dry-run: exit 0, 10 runs, template diff only STRATA_EXL3_EMB+log, no CSV created; no model run).
+
+ 1. PASS - ab.sh:126 SEQ ABBA 5/arm; :150-151 one flock on ~/strata-bench.lock for whole real run; :35-36 fixed prompt/TOKENS_OUT=256; :187-188 fresh process/run, HOST=127.0.0.1; :205 stop_server
+ every run; :99-106 stripped-template equality (only EMB+log).
+ 2. PASS - ab.sh:76-85 forces/asserts --expert-cache auto, --prefill 256, --draft dflash2, PROF=1 both arms, exe/cwd/tokenizer/log under this copy, no Strata-EXL3-clean anywhere; base
+ qwen38-pruned.json verified embhost exe/cwd/tokenizer, no clean string. Minor: --spec not asserted (see defects).
+ 3. PASS - ab.sh:208-222 patterns verified by sed against control.log:23,25 (9.16 GiB,121) and verification/database-1a.log:24,26,52,62 (8.57,113; accepted 165; decode 78.55); control 1-token decode
+ correctly unmatched. Serve-only patterns match source formats generate.cpp:16793 (generated/drafts), :16808 hit rate, :1207-1210 callback=launch. Gate :239-242 makes any empty metric exit=1, not
+ silent.
+ 4. FAIL (parse path ok, surroundings not) - parse failure: row appended exit=1 (:244-247), medians exit=0 only, final exit 1 (:267). BUT config-build failure :178 continues with NO row; :158
+ truncates prior results.csv before any run with no runtime warning/backup (only README:40 discloses), likewise :155 overwrites archived templates, :185 rm per-run logs. Re-run is otherwise
+ idempotent.
+ 5. PASS - README:82-93: 10 rows/5/arm/exit0/no-empty, template diff, slots delta>=14, decode>=, hit strictly >, greedy-ids clause at :92-93 scoped to separate SPEC=0 gate (not this spec-on CSV).
+ 6. PASS - EXL3.md:299-310: vram default+byte-identical, switch+flags, RX9070 measured 9.16GiB->121 at 1.50MiB/slot, ~808 slots/16.8 per layer, +1.16GiB pinned, VRAM fallback with reason, no speed
+ claim, auto-default waits on A/B. Matches voice/AGENTS.
+
+ Defects by severity:
+ D1 med: serve fallback ab.sh:213 never checks produced==256 (only generate pattern :210 does, unused in serve mode); early EOS can exit=0 while accepted_per_token divides by 256 (:224).
+ D2 med: item 4 flaws above (:178, :158).
+ D3 low: --spec 6 unasserted (only --draft :78); README:19 claim currently true via base json.
+ D4 low: ids_sha256 is text hash (ab.sh:225-235, README:73), not token ids as plan gate 2 states.
+ D5 low: README:90-92 accepted/token "compare" has no numeric PASS threshold; template assertion not persisted in CSV (archived templates are diffable).
+ D6 low: docs arithmetic 1184/1.50=789 slots, not ~808 (EXL3.md:305); conclusion vs >=14 gate unchanged.
+
+ Unverified (implementer also flagged): real launch/health spacing, serve lines landing/flushing in engine log before curl returns, PROF perturbation, whether prompt reaches 256 tokens, SPEC=0 greedy
+ gate (no arm here).
+ EOF
+ )"
+
+ {"started":true,"status":"working","turn":0}
+
+ Took 0.2s
+
+
+
+ TASK C review (read-only; I ran bash -n and --dry-run: exit 0, 10 runs, template diff only STRATA_EXL3_EMB+log, no CSV created; no model run).
+
+ 1. PASS - ab.sh:126 SEQ ABBA 5/arm; :150-151 one flock on ~/strata-bench.lock for whole real run; :35-36 fixed prompt/TOKENS_OUT=256; :187-188 fresh process/run, HOST=127.0.0.1; :205 stop_server
+    every run; :99-106 stripped-template equality (only EMB+log).
+ 2. PASS - ab.sh:76-85 forces/asserts --expert-cache auto, --prefill 256, --draft dflash2, PROF=1 both arms, exe/cwd/tokenizer/log under this copy, no Strata-EXL3-clean anywhere; base
+    qwen38-pruned.json verified embhost exe/cwd/tokenizer, no clean string. Minor: --spec not asserted (see defects).
+ 3. PASS - ab.sh:208-222 patterns verified by sed against control.log:23,25 (9.16 GiB,121) and verification/database-1a.log:24,26,52,62 (8.57,113; accepted 165; decode 78.55); control 1-token decode
+    correctly unmatched. Serve-only patterns match source formats generate.cpp:16793 (generated/drafts), :16808 hit rate, :1207-1210 callback=launch. Gate :239-242 makes any empty metric exit=1, not
+    silent.
+ 4. FAIL (parse path ok, surroundings not) - parse failure: row appended exit=1 (:244-247), medians exit=0 only, final exit 1 (:267). BUT config-build failure :178 continues with NO row; :158
+    truncates prior results.csv before any run with no runtime warning/backup (only README:40 discloses), likewise :155 overwrites archived templates, :185 rm per-run logs. Re-run is otherwise
+    idempotent.
+ 5. PASS - README:82-93: 10 rows/5/arm/exit0/no-empty, template diff, slots delta>=14, decode>=, hit strictly >, greedy-ids clause at :92-93 scoped to separate SPEC=0 gate (not this spec-on CSV).
+ 6. PASS - EXL3.md:299-310: vram default+byte-identical, switch+flags, RX9070 measured 9.16GiB->121 at 1.50MiB/slot, ~808 slots/16.8 per layer, +1.16GiB pinned, VRAM fallback with reason, no speed
+    claim, auto-default waits on A/B. Matches voice/AGENTS.
+
+ Defects by severity:
+ D1 med: serve fallback ab.sh:213 never checks produced==256 (only generate pattern :210 does, unused in serve mode); early EOS can exit=0 while accepted_per_token divides by 256 (:224).
+ D2 med: item 4 flaws above (:178, :158).
+ D3 low: --spec 6 unasserted (only --draft :78); README:19 claim currently true via base json.
+ D4 low: ids_sha256 is text hash (ab.sh:225-235, README:73), not token ids as plan gate 2 states.
+ D5 low: README:90-92 accepted/token "compare" has no numeric PASS threshold; template assertion not persisted in CSV (archived templates are diffable).
+ D6 low: docs arithmetic 1184/1.50=789 slots, not ~808 (EXL3.md:305); conclusion vs >=14 gate unchanged.
+
+ Unverified (implementer also flagged): real launch/health spacing, serve lines landing/flushing in engine log before curl returns, PROF perturbation, whether prompt reaches 256 tokens, SPEC=0 greedy
+ gate (no arm here).
+
+
+ Report already sent via hc send $HC_TERMINAL_ID (items 1–3, 5–6 PASS; item 4 FAIL on the :178 skipped-row and :158 silent CSV truncation; defects D1–D6 and unverified items as above). No files were
+ edited and no model was launched.
+
+   Prompt Enhancer  anthropic/claude-opus-5-5 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/run/media/system/BigDrive/Strata/Strata-EXL3-embhost (amd-exl3-community)
+↑47k ↓20k R1.1M CH96.3% $0.019 (sub) 7.1%/1.0M (auto)                                                                                                                        (meta) muse-ember-1.1 • max
+bh O▕████████▏ P▕░░░░░░░░▏ X▕█░░░░░░░▏ ⠏ [observer] herdr 0.9.5

@@ -1,0 +1,17 @@
+TASK A (research only, you are the researcher of a plan written by the coordinator).
+
+PROJECT: /run/media/system/BigDrive/Strata/Strata-EXL3-embhost - a COPY of the user's tree. Never touch or build /run/media/system/BigDrive/Strata/Strata-EXL3-clean (the original). Work only inside the copy; you are read-only anyway.
+
+Read first, in this order: AGENTS.md, then bench/results/2026-12-13-exl3-host-embedding/plan.md (the plan this brief serves), then the code.
+
+TASK A covers plan steps 1-3: load the Qwen3.8-Flash-Next EXL3 token embedding (248320 x 2560 BF16, currently a VRAM-resident EXL3 role) into pinned host RAM and read one row per token, opt-in behind STRATA_EXL3_EMB=auto|host|vram with `vram` = today's behaviour byte-identical. Reuse the existing NativeEmbed pipeline (include/strata/core/native_head.hpp, src/core/native_head.cpp) instead of inventing a new one.
+
+Deliver a numbered brief that pins down, with file:line anchors and exact signatures:
+
+1. NativeEmbed::load_safetensors(): where it goes in src/core/native_head.cpp, which SafetensorsFile calls (include/strata/artifact/safetensors.hpp) resolve model.language_model.embed_tokens.weight across the 3 shards, the validation (shape, BF16 dtype, n_embd%256), and the exact cudaHostAlloc(Mapped|Portable) + memcpy + cudaHostGetDevicePointer sequence to copy from the existing load() (around lines 142-225) including its VRAM fallback, its error strings and its advisor call.
+2. The accessors the DFlash2 drafter will need later (device alias, row bytes, type, n_vocab) and where they belong in the header.
+3. How to make Exl3Pack::build skip the token_embd.weight role: the role loop in src/artifact/exl3_pack.cpp, the kGlobal RoleSpec around line 133, the header signature (include/strata/artifact/exl3_pack.hpp) and all three call sites in src/program/generate.cpp (about 4369, 4849, 10912). Say whether the skip must apply to stage/peer builds too and why, and how --keep-canonical must interact.
+4. Where in src/program/generate.cpp the new load must run relative to the weight build (about 4369), the EXL3 expert auto-sizing (about 5750 and 6650) and set_native_embed(); the Options field, the CLI flag(s), the env parsing, and the single startup stderr line in the neighbouring style.
+5. What must NOT change: anything with STRATA_EXL3_EMB unset, the native GGUF pack path, and --embd-gguf.
+
+Do not edit files, do not run ninja/cmake (the coordinator holds the build lock). Keep the report under 900 words.

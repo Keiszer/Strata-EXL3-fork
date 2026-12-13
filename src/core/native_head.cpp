@@ -2,6 +2,7 @@
 #include "strata/core/weights.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/artifact/safetensors.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/platform/memory.hpp"
@@ -11,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <memory>
 
 namespace strata::core {
 
@@ -218,6 +220,106 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
         n_embd_ = n_embd;
         n_vocab_ = n_vocab;
         return true;
+    } catch (const std::exception& e) {
+        err = std::string("native embedding: ") + e.what();
+        return false;
+    }
+}
+
+// The EXL3 checkpoint's token embedding (opt-in: STRATA_EXL3_EMB=host|auto / --embd-host in generate).
+// HF stores it [n_vocab, n_embd] BF16 row-major; that is already the engine's memory image (ggml spells
+// the same shape [n_embd, n_vocab] - load() above validates that order; the bytes are identical), so the
+// rows are copied out unchanged and read with type 30 (BF16). Measured on the 2.5 bpw Coder-pruned
+// model: 248320 x 2560 BF16 = 1184 MiB pinned, about 16.8 expert slots/layer at 1.50 MiB per slot freed.
+bool NativeEmbed::load_safetensors(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab,
+                                   std::string& err) {
+    if (n_embd <= 0 || n_vocab <= 0 || n_embd % 256) {
+        err = "native embedding: safetensors embedding requires positive dimensions and whole 256-value rows";
+        return false;
+    }
+    try {
+        const uint64_t want = (uint64_t) n_vocab * (uint64_t) n_embd * 2;
+        for (const std::string& path : shards) {
+            // A shard that cannot be opened or parsed (a stray *.safetensors beside the checkpoint) must
+            // not abort a load whose tensor sits in a good shard: fail only when it is in none of them.
+            std::unique_ptr<strata::SafetensorsFile> sf;
+            try {
+                sf = std::make_unique<strata::SafetensorsFile>(path);
+            } catch (const std::exception&) {
+                continue;
+            }
+            const strata::StTensor* t = sf->find("model.language_model.embed_tokens.weight");
+            if (t == nullptr) continue;
+            if (t->shape.size() != 2 || t->shape[0] != n_vocab || t->shape[1] != n_embd || t->dtype != "BF16" ||
+                t->nbytes() != want) {
+                err = "native embedding: model.language_model.embed_tokens.weight is not BF16 [n_vocab, n_embd]";
+                return false;
+            }
+            row_ = (size_t) n_embd * 2;
+            bytes_ = want;
+            const uint8_t* src = sf->data(*t);   // copied out of the mapping below, before sf closes
+            strata::platform::advise_willneed(src, bytes_);   // copied out of the mapping below
+            cudaError_t host_err = cudaHostAlloc(&host_, bytes_, cudaHostAllocMapped | cudaHostAllocPortable);
+            if (host_err != cudaSuccess) {
+                // Under WSL2 the driver's pinned/mapped host budget (~1 GiB) can be spent by the GPU contexts
+                // themselves (three cards). The table is only gathered from, so keep it in the current device's VRAM
+                // instead: it costs its size there and reads faster than over PCIe.
+                cudaGetLastError();
+                host_ = nullptr;
+                void* d = nullptr;
+                if (cudaMalloc(&d, bytes_) != cudaSuccess ||
+                    cudaMemcpy(d, src, bytes_, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    if (d) cudaFree(d);
+                    cudaGetLastError();
+                    err = "native embedding: cannot pin " + std::to_string(bytes_ >> 20) + " MiB: " +
+                          cudaGetErrorString(host_err) + ", nor place it in VRAM";
+                    return false;
+                }
+                std::fprintf(stderr, "strata: native embedding: cannot pin %llu MiB, kept in VRAM instead\n",
+                             (unsigned long long) (bytes_ >> 20));
+                dev_ = d;
+            } else {
+                std::memcpy(host_, src, bytes_);
+                void* d = nullptr;
+#if defined(STRATA_USE_HIP)
+                // #325: the Windows HIP stack can refuse the device alias of a mapped allocation (and, when it gives
+                // one, it is the host address itself - unified addressing; kernels read it correctly there, a
+                // device-to-device copy into it does not land: tests/hip/mapped_alias). The table is only gathered from,
+                // so without an alias it goes into VRAM like the unpinnable case above, instead of failing the start.
+                if (cudaHostGetDevicePointer(&d, host_, 0) != cudaSuccess || d == nullptr) {
+                    cudaGetLastError();
+                    d = nullptr;
+                    if (cudaMalloc(&d, bytes_) != cudaSuccess ||
+                        cudaMemcpy(d, src, bytes_, cudaMemcpyHostToDevice) != cudaSuccess) {
+                        if (d) cudaFree(d);
+                        cudaGetLastError();
+                        err = "native embedding: no device alias for the mapped table, and no VRAM to copy it into";
+                        // The auto caller continues with the VRAM table: do not hold the pinned table (~1.2 GiB).
+                        cudaFreeHost(host_); host_ = nullptr; dev_ = nullptr; bytes_ = 0;
+                        return false;
+                    }
+                    cudaFreeHost(host_);   // the destructor frees dev_ when host_ is null
+                    host_ = nullptr;
+                    std::fprintf(stderr, "strata: native embedding: no device alias for the mapped table, kept in VRAM\n");
+                }
+#else
+                if (cudaHostGetDevicePointer(&d, host_, 0) != cudaSuccess) {
+                    cudaGetLastError();
+                    err = "native embedding: no device alias for the mapped table";
+                    // The auto caller continues with the VRAM table: do not hold the pinned table (~1.2 GiB).
+                    cudaFreeHost(host_); host_ = nullptr; dev_ = nullptr; bytes_ = 0;
+                    return false;
+                }
+#endif
+                dev_ = d;
+            }
+            type_ = 30;   // BF16 (the ggml type id iq_embed_rows / iq_dequant_f32 read)
+            n_embd_ = n_embd;
+            n_vocab_ = n_vocab;
+            return true;
+        }
+        err = "native embedding: model.language_model.embed_tokens.weight absent from the safetensors shards";
+        return false;
     } catch (const std::exception& e) {
         err = std::string("native embedding: ") + e.what();
         return false;

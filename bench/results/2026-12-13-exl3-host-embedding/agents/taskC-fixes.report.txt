@@ -1,0 +1,120 @@
+ $ grep -n "STRATA_EXL3_EMB=host\|1,184 MiB is about 808\|16.8 per layer\|byte-identical to not having" docs/EXL3.md; grep -c "flock" bench/results/2026-12-13-exl3-host-embedding/ab/ab.sh; grep -n
+ "exec 9>\|flock 9" bench/results/2026-12-13-exl3-host-embedding/ab/ab.sh
+
+ ... (2 earlier lines, ctrl+o to expand)
+ 305:slot), 1,184 MiB is about 808 more slots, roughly 16.8 per layer. If pinning or the device alias is refused,
+ 307:`STRATA_EXL3_EMB=vram`, the path is byte-identical to not having the variable; `--embd-host` / `--embd-vram`
+ 5
+ 150:exec 9>"$HOME/strata-bench.lock"
+ 151:flock 9
+
+ Took 0.0s
+
+
+
+ $ hc send "$HC_TERMINAL_ID" "TASK C done. Files: created ab/ab.sh (executable: 5 runs/arm, ABBA vram,host,host,vram..., fresh server/run via examples/qwen38-pruned-config.sh, HOST=127.0.0.1, one
+ flock ~/strata-bench.lock held whole script, per-run STRATA_CONFIG copies, fixed 256-token temp-0 request) and ab/README.md (arms, how-to-run, acceptance a-e from brief item 4). Templates generated
+ from copy's qwen38-pruned.json with --expert-cache auto/--prefill 256 asserted, DFlash2 asserted on, STRATA_EXL3_PROF=1 both arms, exe/cwd/tokenizer/log asserted inside embhost copy and no
+ Strata-EXL3-clean string. Edited docs/EXL3.md:299-310 paragraph under 'Running the model' after expert-cache table (1184MiB pinned host RAM, PCIe row/token, ~808 slots/~16.8/layer at 1.50MiB
+ measured RX9070 9.16GiB->121, +1.16GiB pinned, VRAM fallback, vram/unset default byte-identical, flip only on A/B; no speed claim). Parse patterns (verbatim shapes): 'EXL3 expert cache auto:
+ ([0-9.]+) GiB free -> ([0-9]+) slots/layer'; 'EXL3 expert stream ready \\(([0-9]+) slots/layer,'; generate-mode 'decode 256 tokens in ... ms -> ([0-9.]+) tok/s' + 'speculation ... drafts accepted
+ ([0-9]+) of'; serve-mode fallback 'generated in ... ms \\(([0-9.]+) tok/s\\), drafts accepted ([0-9]+) of' (serve has no generate summary - printf path not used in serve mode); 'decode expert cache
+ hit rate: ([0-9.]+)%'; 'strata EXL3 request profile:.*callback ([0-9.]+) ms = launch'. Hit/callback searched in serve log first, then engine log (engine stderr->cfg log, serve/server.py:809).
+ Verification: bash -n OK; --dry-run exit 0, 10 runs ABBA, template diff exactly env.STRATA_EXL3_EMB+log lines, nothing launched/no results.csv; patterns tested vs real control.log/database-1a.log
+ (121 slots, 78.55 tok/s, 165 accepted) and synthetic serve-format lines. NOT verified without GPU: actual launch/health/request flow, that serve-mode lines land as expected, PROF perturbation size.
+ No benchmark/build/model run; nothing under Strata-EXL3-clean touched."
+
+ {"started":true,"status":"working","turn":0}
+
+ Took 0.2s
+
+
+
+ TASK C done. Files: created ab/ab.sh (executable: 5 runs/arm, ABBA vram,host,host,vram..., fresh server/run via examples/qwen38-pruned-config.sh, HOST=127.0.0.1, one flock ~/strata-bench.lock held
+ whole script, per-run STRATA_CONFIG copies, fixed 256-token temp-0 request) and ab/README.md (arms, how-to-run, acceptance a-e from brief item 4). Templates generated from copy's qwen38-pruned.json
+ with --expert-cache auto/--prefill 256 asserted, DFlash2 asserted on, STRATA_EXL3_PROF=1 both arms, exe/cwd/tokenizer/log asserted inside embhost copy and no Strata-EXL3-clean string. Edited
+ docs/EXL3.md:299-310 paragraph under 'Running the model' after expert-cache table (1184MiB pinned host RAM, PCIe row/token, ~808 slots/~16.8/layer at 1.50MiB measured RX9070 9.16GiB->121, +1.16GiB
+ pinned, VRAM fallback, vram/unset default byte-identical, flip only on A/B; no speed claim). Parse patterns (verbatim shapes): 'EXL3 expert cache auto: ([0-9.]+) GiB free -> ([0-9]+) slots/layer';
+ 'EXL3 expert stream ready \(([0-9]+) slots/layer,'; generate-mode 'decode 256 tokens in ... ms -> ([0-9.]+) tok/s' + 'speculation ... drafts accepted ([0-9]+) of'; serve-mode fallback 'generated in
+ ... ms \(([0-9.]+) tok/s\), drafts accepted ([0-9]+) of' (serve has no generate summary - printf path not used in serve mode); 'decode expert cache hit rate: ([0-9.]+)%'; 'strata EXL3 request
+ profile:.*callback ([0-9.]+) ms = launch'. Hit/callback searched in serve log first, then engine log (engine stderr->cfg log, serve/server.py:809). Verification: bash -n OK; --dry-run exit 0, 10
+ runs ABBA, template diff exactly env.STRATA_EXL3_EMB+log lines, nothing launched/no results.csv; patterns tested vs real control.log/database-1a.log (121 slots, 78.55 tok/s, 165 accepted) and
+ synthetic serve-format lines. NOT verified without GPU: actual launch/health/request flow, that serve-mode lines land as expected, PROF perturbation size. No benchmark/build/model run; nothing under
+ Strata-EXL3-clean touched.
+
+
+ Task C complete and reported via hc send to the coordinator (t4n).
+
+ Deliverables in this copy (Strata-EXL3-embhost):
+ - bench/results/2026-12-13-exl3-host-embedding/ab/ab.sh — ABBA A/B harness, one ~/strata-bench.lock flock, template-diff assertion, --dry-run
+ - bench/results/2026-12-13-exl3-host-embedding/ab/README.md — arms, usage, parse patterns, acceptance criteria
+ - docs/EXL3.md:299 — STRATA_EXL3_EMB paragraph under “Running the model”, no speed claim
+
+ Verified: bash -n clean; --dry-run exits 0 with 10 ABBA runs and a diff limited to env.STRATA_EXL3_EMB + log path; parse patterns checked against the real RX 9070 verification logs. No model, build,
+ or benchmark was launched.
+
+ Observational memory: observer skipped — all candidates failed (sessionFallback disabled, won't use main model)
+
+
+ <hc from="t4c">REVIEW CAME BACK: items 1,2,3,5,6 PASS; item 4 FAIL; six defects. Fix these in ab/ab.sh, ab/README.md and the docs paragraph. Nothing else.
+
+ D1 (med) the serve-mode fallback never checks that the run produced the 256 output tokens, so an early EOS yields exit=0 while accepted_per_token still divides by 256. Take the produced count from
+ the response body itself (usage.completion_tokens, or the log line that carries it) in BOTH arms and require it to equal the configured 256; anything else is a failed row (exit != 0, empty metrics).
+
+ D2 (med) two silent-data-loss paths: a config build failure continues with NO row at all, and the script truncates a previous results.csv (and overwrites archived templates, and removes per-run
+ logs) before any run happens. Make every run produce a row - a failed row if the config could not be built - and move an existing results.csv/templates aside to a timestamped .prev file with a
+ printed line instead of overwriting them.
+
+ D3 (low) assert --spec 6 in the templates, like --draft already is, so the arms cannot silently lose the drafter's spec depth.
+
+ D4 (low) ids_sha256 is a hash of text, not of token ids. Either hash token ids or rename the column to what it is, and fix the README sentence that claims token ids.
+
+ D5 (low) accepted/token has no numeric PASS threshold. Say plainly in the README that it is reported for the human call (with the direction expected), and persist the template-diff fingerprint in
+ the CSV so the "only one variable changed" claim travels with the data.
+
+ D6 (low) the numbers are wrong because of a MB/MiB mix-up: the table is 248320 x 2560 x 2 = 1,271,398,400 bytes = 1,212.5 MiB = 1.18 GiB, and 1,212 MiB / 1.50 MiB = 808 slots = 16.8 slots/layer.
+ State it consistently (bytes, MiB and the slot count) in the docs paragraph and the README, and do not mix 1184 with 808 anywhere.
+
+ Verify with bash -n and --dry-run (no model launch, no GPU, no ninja). Report what changed and the corrected numbers.</hc>
+
+
+ Fixing all six review defects in the harness, README, and docs paragraph.
+
+
+ read bench/results/2026-12-13-exl3-host-embedding/ab/ab.sh
+
+
+
+ ctx_search queries=[""] source="s1p"
+ Source "Read:#call_01a26e5da13072b581cb7c4d6b877d35|fc_01a26e5da13072b581cb7c4d6b877d35" in order, bytes 0-13600 of 13600:
+ #!/usr/bin/env bash
+ # A/B for STRATA_EXL3_EMB (token embedding in VRAM vs pinned host RAM) on the pinned
+ # Qwen3.8-Flash-Next Coder-pruned EXL3 preset. See README.md in this directory.
+ #
+ #   ./ab.sh           5 fresh server processes per arm, ABBA-interleaved, one flock
+ #   ./ab.sh --dry-run print the exact per-run commands and the template diff; launch nothing
+ #
+ # Invoke WITHOUT an outer flock: this script holds ~/strata-bench.lock itself for the
+ # whole run (CONTINUE.md: "Scripts with their own flock must be invoked without a
+ ... (259 more lines, ctrl+o to expand)
+
+
+ Verifying memory calculations and updating documentation to correct MiB and GiB values and slot counts.
+
+ Renaming the hash column to text_sha256 and clarifying README wording and acceptance metrics.
+
+ Adding a template-diff fingerprint column to CSV and handling config/request failures with placeholder rows.
+
+ Error: The model failed to generate a response.
+ If this looks like a pi bug, /bug sends a report to the developers.
+
+ Observational memory: 2 repeated notices this run — observer skipping inferzero/qwen3.6-35b-a3b-mtp (cooldown — details in cooldown log) (×8); observer skipped — all candidates failed
+ (sessionFallback disabled, won't use main model) (×4)
+
+   Prompt Enhancer  anthropic/claude-opus-5-5 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/run/media/system/BigDrive/Strata/Strata-EXL3-embhost (amd-exl3-community)
+↑55k ↓23k R2.3M $0.026 (sub) 8.1%/1.0M (auto)                                                                                                                                (meta) muse-ember-1.1 • max
+bh O▕████████▏ P▕░░░░░░░░▏ X▕█░░░░░░░▏ herdr 0.9.5

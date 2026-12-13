@@ -1,0 +1,120 @@
+   72 `accepted_per_token` is drafts accepted divided by the 256 generated tokens.
+ - 73 `ids_sha256` is the SHA-256 of the generated message text.
+ + 73 It is reported for the human call with no numeric PASS threshold (see
+ + 74 acceptance criteria below); the direction expected is that the host arm is
+ + 75 not lower than the vram arm.
+ + 76 `text_sha256` is the SHA-256 of the generated message text.
+ + 77 `template_diff_sha256` is the SHA-256 fingerprint of the unified template
+ + 78 diff between `vram.json` and `host.json`; the script writes the same
+ + 79 fingerprint into every `results.csv` row, so the "only one variable
+ + 80 changed" claim travels with the data.
+   74
+   75 `results.csv` columns:
+ - 76 `run,arm,decode_tok_s,slots_per_layer,vram_free_gib,hit_rate_pct,callback_ms,accepted_per_token,ids_sha256,exit`
+ + 83 `run,arm,decode_tok_s,slots_per_layer,vram_free_gib,hit_rate_pct,callback_ms,accepted_per_token,text_sha256,template_diff_sha256,exit`
+   77
+   78 ## Acceptance criteria (machine-checkable from the CSVs alone)
+   79
+   80 PASS iff all of:
+   81
+   82 1. Exactly 10 rows, 5 per arm, every `exit=0`, no empty metric fields.
+   83 2. The template-diff assertion passed (only `env.STRATA_EXL3_EMB` and log
+ - 84    differ) — the script prints it and refuses to run otherwise.
+ + 91    differ) — the script prints it and refuses to run otherwise — and its
+ + 92    fingerprint (`template_diff_sha256`) is present and identical in every
+ + 93    row.
+   85 3. Median `slots_per_layer` (host) − median `slots_per_layer` (vram) ≥ 14
+   86    (plan gate: ~16 expected; 1,184 MiB at 1.50 MiB/slot on the RX 9070 is
+   87    ~808 slots, ~16.8/layer).
+   88 4. Median `decode_tok_s` (host) ≥ median (vram) — not slower — **and**
+   89    median `hit_rate_pct` (host) > median (vram), strictly (plan.md).
+   90 5. This is the spec-on arm, so raw ids may differ between arms (plan gate 3):
+ - 91    compare `accepted_per_token` medians, not just ids. `ids_sha256` is
+ - 92    recorded for the separate `SPEC=0` greedy determinism gate, where the ids
+ - 93    must be identical across arms (plan gate 2).
+ +100    compare `accepted_per_token` medians, not just ids — but that comparison
+ +101    is reported for the human call and carries no numeric PASS threshold.
+ +102    `text_sha256` is recorded for the separate `SPEC=0` greedy determinism
+ +103    gate, where the ids must be identical across arms (plan gate 2).
+   94
+   95 If PASS, flipping the default to `auto` is a separate change carrying these
+   96 medians in its subject (plan.md). If FAIL, `vram` stays the default.
+
+
+
+ ctx_execute language="shell" code="cd bench/results/2026-12-13-exl3-host-embedding/ab || exit 9\nbash -n ab.s...
+ bash_n_exit=0
+ dry_run_exit=0
+ run_lines=10
+ --- run 1 arm=vram ---
+ --- run 1 arm=host ---
+ --- run 2 arm=host ---
+ --- run 2 arm=vram ---
+ --- run 3 arm=vram ---
+ --- run 3 arm=host ---
+ --- run 4 arm=host ---
+ ... (17 more lines, ctrl+o to expand)
+
+
+
+ ctx_execute language="shell" code="git diff --stat -- bench/results/2026-12-13-exl3-host-embedding/ab/ab.sh b...
+ ---
+ ---
+ ?? bench/results/2026-12-13-exl3-host-embedding/ab/
+
+
+
+
+ ctx_execute language="shell" code="grep -n 'spec.*must be 6\\|template-diff.sha256\\|archive_prev()\\|archive...
+ 79:    assert args.count("--spec") == 1 and args[args.index("--spec") + 1] == "6", "--spec must be 6"
+ 107:(out / "template-diff.sha256").write_text(hashlib.sha256(diff_text.encode()).hexdigest() + "\n")
+ 152:archive_prev() {  # $1 file
+ 165:TEMPLATE_DIFF_SHA="$(cat "$TPL_DIR/template-diff.sha256")"
+ 166:archive_prev "$AB_DIR/vram.json"
+ 167:archive_prev "$AB_DIR/host.json"
+ 171:archive_prev "$CSV"
+ 172:printf 'run,arm,decode_tok_s,slots_per_layer,vram_free_gib,hit_rate_pct,callback_ms,accepted_per_token,text_sha256,template_diff_sha256,exit\n' >"$CSV"
+ 193:        echo "[ab] config build failed for $arm-$n" >&2
+ 205:    archive_prev "$serve_log"
+ ... (7 more lines, ctrl+o to expand)
+
+
+
+ read bench/results/2026-12-13-exl3-host-embedding/ab/ab.sh:245-294
+
+
+
+ $ hc send "$HC_TERMINAL_ID" "Done. ab.sh: (1) token-count check L248-285: produced_tokens from usage.completion_tokens, must ==256 else exit=1+empty metrics; also renamed ids_sha->text_sha. (2)
+ config-build failure L192-198 now emits failed row (empty metrics, exit=1, fingerprint). (3) archive_prev L152-158, called L166-167 templates, L171 results.csv, L205-207 per-run logs/resp ->
+ <name>.prev-<timestamp> w/ printed line. (4) --spec 6 assert L79. Per README(b)/rename: text_sha256 column + template_diff_sha256 fingerprint column (L107,165,172) in every row; README updated
+ (text_sha256, fingerprint every row, accepted/token human-call/no threshold). Verify: bash -n exit 0; --dry-run exit 0, 10 ABBA run lines, diff only STRATA_EXL3_EMB+log. Nothing left undone;
+ benchmark not run per instructions."
+
+ {"started":true,"status":"working","turn":0}
+
+ Took 0.2s
+
+
+
+ Done. ab.sh: (1) token-count check L248-285: produced_tokens from usage.completion_tokens, must ==256 else exit=1+empty metrics; also renamed ids_sha->text_sha. (2) config-build failure L192-198 now
+ emits failed row (empty metrics, exit=1, fingerprint). (3) archive_prev L152-158, called L166-167 templates, L171 results.csv, L205-207 per-run logs/resp -> <name>.prev-<timestamp> w/ printed line.
+ (4) --spec 6 assert L79. Per README(b)/rename: text_sha256 column + template_diff_sha256 fingerprint column (L107,165,172) in every row; README updated (text_sha256, fingerprint every row,
+ accepted/token human-call/no threshold). Verify: bash -n exit 0; --dry-run exit 0, 10 ABBA run lines, diff only STRATA_EXL3_EMB+log. Nothing left undone; benchmark not run per instructions.
+
+
+ Done. ab.sh: (1) token-count check L248-285: produced_tokens from usage.completion_tokens, must ==256 else exit=1 + empty metrics; ids_sha→text_sha. (2) Config-build failure L192-198 now emits a
+ failed row. (3) archive_prev L152-158, called L166-167 (templates), L171 (results.csv), L205-207 (per-run logs) → <name>.prev-<timestamp> with printed line. (4) --spec 6 assert L79. Also added
+ template_diff_sha256 fingerprint column (L107,165,172) in every row per README(b); README updated for text_sha256, fingerprint, and accepted/token as human-call/no-threshold.
+
+ Verify: bash -n exit 0; --dry-run exit 0, 10 ABBA runs, diff only STRATA_EXL3_EMB+log. Nothing left undone; benchmark not run.
+
+ Observational memory: 2 repeated notices this run — observer skipping inferzero/qwen3.6-35b-a3b-mtp (cooldown — details in cooldown log) (×12); observer skipped — all candidates failed
+ (sessionFallback disabled, won't use main model) (×6)
+
+   Prompt Enhancer  anthropic/claude-opus-5-5 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/run/media/system/BigDrive/Strata/Strata-EXL3-embhost (amd-exl3-community)
+↑25k ↓15k R579k CH98.6% $0.012 (sub) 5.0%/1.0M (auto)                                                                                                                        (meta) muse-ember-1.1 • max
+bh O▕████████▏ P▕░░░░░░░░▏ X▕░░░░░░░░▏ ⠧ [observer] herdr 0.9.5

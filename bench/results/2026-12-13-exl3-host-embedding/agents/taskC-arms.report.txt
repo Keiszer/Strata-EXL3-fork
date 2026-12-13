@@ -1,0 +1,120 @@
+   55 }
+   56 trap cleanup EXIT INT TERM
+   57
+   58 # --- templates -------------------------------------------------------------
+ - 59 # Copy qwen38-pruned.json, fix the baseline to the plan arms (--expert-cache auto,
+ - 60 # --prefill 256; DFlash2 already on in the preset), set PROF in both arms and
+ - 61 # EMB per arm. Assert exe/cwd/tokenizer/log stay inside THIS copy (never the
+ + 59 # Copy qwen38-pruned.json, taking its "args" exactly as they are (the user's
+ + 60 # tuning; DFlash2/--spec 6 asserted, not rewritten), set PROF in both arms
+ + 61 # and EMB per arm. Assert exe/cwd/tokenizer/log stay inside THIS copy (never the
+   62 # original Strata-EXL3-clean tree) and that the two templates differ only in
+   63 # env.STRATA_EXL3_EMB and log. Prints the unified diff either way.
+   64 make_templates() {  # $1 = output dir for {vram,host}.json
+   65     python3 - "$ROOT" "$AB_DIR" "$1" <<'PY'
+      ...
+   70 base = json.loads((root / "qwen38-pruned.json").read_text())
+   71
+   72 def build(arm):
+   73     cfg = copy.deepcopy(base)
+ - 74     args = cfg["args"]
+ - 75     for flag, val in (("--expert-cache", "auto"), ("--prefill", "256")):
+ - 76         assert args.count(flag) == 1, f"{flag} occurs {args.count(flag)} times"
+ - 77         args[args.index(flag) + 1] = val
+ + 74     args = cfg["args"]  # inherited exactly as-is; never rewritten
+   78     assert args.count("--draft") == 1 and args[args.index("--draft") + 1] == "dflash2", "DFlash2 must be on"
+   79     assert args.count("--spec") == 1 and args[args.index("--spec") + 1] == "6", "--spec must be 6"
+   80     cfg["env"]["STRATA_EXL3_PROF"] = "1"          # both arms: instrumentation, not treatment
+   81     cfg["env"]["STRATA_EXL3_EMB"] = arm           # the ONE treatment variable
+      ...
+  129
+  130 if (( DRY_RUN )); then
+  131     TPL_DIR="$WORK/templates"; mkdir -p "$TPL_DIR"
+  132     make_templates "$TPL_DIR" || exit 1
+ +130     echo "[ab] inherited args (qwen38-pruned.json, unchanged): $(python3 -c 'import json,sys; print(" ".join(json.load(open(sys.argv[1]))["args"]))' "$TPL_DIR/vram.json")"
+  133     echo
+  134     echo "[ab] --dry-run: nothing launched, no lock taken, no results.csv written"
+  135     n_vram=0; n_host=0
+  136     for arm in "${SEQ[@]}"; do
+      ...
+
+
+
+ edit bench/results/2026-12-13-exl3-host-embedding/ab/README.md
+
+      ...
+   11 | --- | --- |
+   12 | vram | `vram` (today's path) |
+   13 | host | `host` (table in pinned host RAM) |
+   14
+ - 15 Both arms are generated from `qwen38-pruned.json` by `ab.sh` and otherwise
+ - 16 match plan.md's arms exactly: `--expert-cache auto`, `--prefill 256`, DFlash2
+ - 17 on (`--draft dflash2 --spec 6`). The script asserts the two archived templates
+ + 15 Both arms are generated from `qwen38-pruned.json` by `ab.sh`, inheriting
+ + 16 the user's tuning in its `args` exactly as they are — `--expert-cache 105`,
+ + 17 `--expert-ram-cache 0`, `--max-context 204800`, `--kv-resident 20480`,
+ + 18 `--kv int8`, `--prefill 8192`, `--vram-reserve-mib 128`, `--draft dflash2`,
+ + 19 `--spec 6`, `--draft-conf 0.50` — and changing nothing in them (the script
+ + 20 only asserts `--draft dflash2` and `--spec 6` are present). Only the
+ + 21 embedding placement differs: `env.STRATA_EXL3_EMB`, plus
+ + 22 `STRATA_EXL3_PROF=1` in both arms and the per-run log path. The script
+ + 23 asserts the two archived templates
+   18 (`vram.json`, `host.json`, rewritten on each real run) differ only in
+   19 `env.STRATA_EXL3_EMB` and the log path, and that `exe`/`cwd`/`tokenizer`/`log`
+   20 point into this copy of the tree, never `Strata-EXL3-clean`. Each run launches
+   21 through `examples/qwen38-pruned-config.sh` with `STRATA_CONFIG` pointing at a
+      ...
+
+
+
+ ctx_execute language="shell" code="cd bench/results/2026-12-13-exl3-host-embedding/ab || exit 9\nbash -n ab.s...
+ bash_n_exit=0
+ dry_run_exit=0 runs=10
+ --- diff +/- ---
+ -    "STRATA_EXL3_EMB": "vram"
+ +    "STRATA_EXL3_EMB": "host"
+ -  "log": "/run/media/system/BigDrive/Strata/Strata-EXL3-embhost/bench/results/2026-12-13-exl3-host-embedding/ab/vram.engine.log"
+ +  "log": "/run/media/system/BigDrive/Strata/Strata-EXL3-embhost/bench/results/2026-12-13-exl3-host-embedding/ab/host.engine.log"
+ --- inherited args line ---
+ [ab] inherited args (qwen38-pruned.json, unchanged): --gpu 0 --exl3 /run/media/system/BigDrive/Strata/Strata-EXL3-embhost/../models/qwen38-flash-next-coder-pruned-exl3-2.5bpw --ple-gguf
+ /run/media/system/BigDrive/Strata/Strata-EXL3-embhost/../models/coder-pruned-mxfp4/Qwen3.8-Flash-Next-Coder-pruned-MXFP4-00003-of-00006.gguf --ple-io direct --ple-row-cache 0 --expert-profile
+ /run/media/system/BigDrive/Strata/Strata-EXL3-embhost/data/expert-profile-coder.bin --expert-cache 105 --expert-ram-cache 0 --max-context 204800 --kv-resident 20480 --kv int8 --draft dflash2
+ --draft-model /run/media/system/BigDrive/Strata/Strata-EXL3-embhost/../models/qwen38-dflash2-mxfp4 --spec 6 --draft-conf 0.50 --prefill 8192 --vram-reserve-mib 128
+ --- stale mutations check ---
+ ... (4 more lines, ctrl+o to expand)
+
+
+
+ $ hc send "$HC_TERMINAL_ID" "Done. Removed in ab.sh: the loop rewriting --expert-cache to auto and --prefill to 256 (and stale comments claiming them); args now inherited exactly, only --draft
+ dflash2/--spec 6 asserts (L75-76), EMB treatment + PROF both arms remain. README arms section now states user tuning inherited, only embedding placement differs, quoting values. Dry-run: bash -n
+ exit 0, --dry-run exit 0, 10 runs; diff lines only: -STRATA_EXL3_EMB vram/+host and -log vram.engine.log/+host.engine.log. Inherited args as printed include: --expert-cache 105 --expert-ram-cache 0
+ --max-context 204800 --kv-resident 20480 --kv int8 --draft dflash2 --spec 6 --draft-conf 0.50 --prefill 8192 --vram-reserve-mib 128 (plus unchanged gpu/model paths). Benchmark not run."
+
+ {"started":true,"status":"working","turn":1}
+
+ Took 0.2s
+
+
+
+ Done. Removed in ab.sh: the loop rewriting --expert-cache to auto and --prefill to 256 (and stale comments claiming them); args now inherited exactly, only --draft dflash2/--spec 6 asserts (L75-76),
+ EMB treatment + PROF both arms remain. README arms section now states user tuning inherited, only embedding placement differs, quoting values. Dry-run: bash -n exit 0, --dry-run exit 0, 10 runs;
+ diff lines only: -STRATA_EXL3_EMB vram/+host and -log vram.engine.log/+host.engine.log. Inherited args as printed include: --expert-cache 105 --expert-ram-cache 0 --max-context 204800 --kv-resident
+ 20480 --kv int8 --draft dflash2 --spec 6 --draft-conf 0.50 --prefill 8192 --vram-reserve-mib 128 (plus unchanged gpu/model paths). Benchmark not run.
+
+
+ Done. Removed in ab.sh: the loop rewriting --expert-cache to auto and --prefill to 256 (and stale comments claiming them); args now inherited exactly, only --draft dflash2/--spec 6 asserts (L75-76),
+ EMB treatment + PROF in both arms remain. README arms section now states the user's tuning is inherited, only embedding placement differs, quoting the values.
+
+ Dry-run: bash -n exit 0, --dry-run exit 0, 10 runs; diff only STRATA_EXL3_EMB vram/host and log vram.engine.log/host.engine.log. Inherited args as printed include: --expert-cache 105
+ --expert-ram-cache 0 --max-context 204800 --kv-resident 20480 --kv int8 --draft dflash2 --spec 6 --draft-conf 0.50 --prefill 8192 --vram-reserve-mib 128. Benchmark not run.
+
+ Observational memory: 2 repeated notices this run — observer skipping inferzero/qwen3.6-35b-a3b-mtp (cooldown — details in cooldown log) (×22); observer skipped — all candidates failed
+ (sessionFallback disabled, won't use main model) (×11)
+
+   Prompt Enhancer  anthropic/claude-opus-5-5 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/run/media/system/BigDrive/Strata/Strata-EXL3-embhost (amd-exl3-community)
+↑34k ↓19k R1.1M CH99.0% $0.017 (sub) 5.8%/1.0M (auto)                                                                                                                        (meta) muse-ember-1.1 • max
+bh O▕████████▏ P▕░░░░░░░░▏ X▕░░░░░░░░▏ herdr 0.9.5

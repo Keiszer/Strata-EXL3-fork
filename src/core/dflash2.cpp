@@ -518,13 +518,24 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, std::st
     // the embedding: the target's own table, gathered row by row (the EXL3 target stages it dense 16-bit)
     const WeightRef* we = wt.find("token_embd.weight");
     if (we == nullptr || we->data == nullptr || (we->kind != WeightKind::Bf16InF32 && we->kind != WeightKind::F16InF32)) {
-        err = "dflash2: the target's token_embd.weight is missing or not a 16-bit table";
-        return false;
+        // STRATA_EXL3_EMB=host skips the canonical table, so fall back to the native embedding when it is a BF16
+        // table of exactly this drafter's width: its contiguous rows are the layout the gather below reads, and
+        // device() is the mapped host alias (or the VRAM copy when pinning fell back), so no kernel change is needed.
+        const NativeEmbed* ne = native_embed();
+        if (ne == nullptr || ne->device() == nullptr || ne->type() != 30 ||
+            (int64_t) (ne->row_bytes() / 2) != N_ || ne->row_bytes() != (size_t) N_ * 2) {
+            err = "dflash2: the target's token_embd.weight is missing or not a 16-bit table, and no usable native embedding is set";
+            return false;
+        }
+        embd_ = (const uint16_t*) ne->device();
+        embd_bf16_ = true;
+        embd_vocab_ = ne->n_vocab();
+    } else {
+        embd_ = (const uint16_t*) we->data;
+        embd_vocab_ = we->ne1;
+        embd_bf16_ = we->kind == WeightKind::Bf16InF32;
+        if ((int64_t) we->ne0 != N_) { err = "dflash2: the target's embedding width differs from the drafter's"; return false; }
     }
-    embd_ = (const uint16_t*) we->data;
-    embd_vocab_ = we->ne1;
-    embd_bf16_ = we->kind == WeightKind::Bf16InF32;
-    if ((int64_t) we->ne0 != N_) { err = "dflash2: the target's embedding width differs from the drafter's"; return false; }
     // the embedding must cover everything the drafter gathers: the block's anchor rows (any committed
     // token the engine feeds) and the 7 mask rows (mask_token_).  The top-k's head rows cover the rest.
     if (embd_vocab_ < vocab_ || (int64_t) mask_token_ >= embd_vocab_) {
@@ -683,6 +694,8 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err) {
     try {
         const int B = kRows;
         df2_rope_table_inv(d_meta_ + 8, B, rope_inv_, rt_blk_, cs);
+        // embd_ may be the mapped host table bound above (STRATA_EXL3_EMB=host): BF16 rows of N_ * 2 bytes are
+        // exactly the contiguous layout this gather reads, through the device alias - do not "fix" it to a copy.
         strata::kernels::exl3_embed_gather_rows(embd_, N_, embd_vocab_, embd_bf16_, d_meta_ + 24, B, h_, cs);
         df2_rms(h_, f32("layers.0.input_layernorm.weight"), xn_, B, N_, eps_, cs);
         for (int l = 0; l < L_; ++l) {

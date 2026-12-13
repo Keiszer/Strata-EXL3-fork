@@ -296,6 +296,19 @@ the same experts again.  Measured on the same machine, same prompt, third run of
 | 0 | 5.5 tok/s | 4.9 tok/s |
 | auto (315 slots/layer, 26.3 GiB) | 11.9 tok/s | 9.0 tok/s |
 
+**The token embedding can stay in host RAM (`STRATA_EXL3_EMB=host`).** On the 2.5 bpw Coder-pruned model the
+table is 248,320 x 2,560 BF16 = 1,271,398,400 B = 1,212.5 MiB (1.18 GiB), held in VRAM by default and read one
+5,120 B row per token. With
+`STRATA_EXL3_EMB=host` (or `auto`, which picks host RAM only when the table is at least `STRATA_EXL3_EMB_MIN_MIB`,
+128 MiB by default) the same bytes sit in pinned host RAM instead — 1,212.5 MiB more pinned RAM — and each
+row is read over PCIe. The freed VRAM goes to the expert cache by itself, because `auto` sizes from the free
+VRAM it measures after the load: measured on the RX 9070 (`9.16 GiB free -> 121 slots/layer` at 1.50 MiB per
+slot), 1,212.5 MiB / 1.50 MiB = 808 slots, roughly 16.8 per layer. If pinning or the device alias is refused,
+the table loads in VRAM and the reason is printed, so the run continues either way. Unset, and with
+`STRATA_EXL3_EMB=vram`, the path is byte-identical to not having the variable; `--embd-host` / `--embd-vram`
+select the same two ways. Whether `auto` becomes the default waits on the A/B medians (5 runs per arm,
+`bench/results/2026-12-13-exl3-host-embedding/ab/`); no speed claim is made here until those numbers exist.
+
 **Where a token's time goes, and why the first tokens are not the steady state.**  A conversation's routing
 starts by exploring and saturates: measured on the W7800, a 220-token run's per-token cache hit rate went
 **82% -> 90% -> 92.5% -> 98.8% -> 99.0%**, and the uploads per token fell from 400+ ms to **20-37 ms**.  In that

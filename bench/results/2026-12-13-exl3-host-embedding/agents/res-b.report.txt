@@ -1,0 +1,120 @@
+ 2. The two gathers; bit-exact over float out. Canonical embed_row (src/core/layer.cpp:1257-1274; decl include/strata/core/layer.hpp:523-524), Bf16InF32/F16InF32 branch:
+   const uint16_t* row = (const uint16_t*)w->data + (size_t)token * w->ne0;
+   exl3_embed_gather(row, w->ne0, w->kind==WeightKind::Bf16InF32, out_dev, stream);
+ whose kernel is BF16 via uint32 h<<16 then memcpy to float, else half2float (src/kernels/cuda/exl3.cu:5388-5393).
+ Host path dispatch embed_row:1259-1262 calls NativeEmbed::gather_one (src/core/native_head.cpp:231-232):
+   iq_dequant_f32(type_, (const uint8_t*)dev_ + (size_t)token*row_, n_embd_, out, stream);
+ and gather_dev (:227-228) calls iq_embed_rows(type_,dev_,row_,tokens,n_tok,n_embd_,out,stream). For BF16 type 30, iq_row_bytes==n*2 (src/kernels/cuda/iq_kernels.cu:2904) and dq_bf16 does
+ __uint_as_float((uint32_t)x[j]<<16) (:2012-2014, via dq_dispatch case 30 :2057). Same pure widening, no rounding/arithmetic, so memcmp of the float buffers is bit-exact (as #290 proves vs host
+ reference).
+
+ 3. Smallest real-checkpoint test. Extend native_expert_parity.cpp with check_exl3_embd_row_parity(dir,s), mode --exl3-embd-row-parity <dir> (no new executable; plan step 1 load_safetensors is a
+ prerequisite, it does not exist yet in native_head.hpp/.cpp). Steps: resolve model.language_model.embed_tokens.weight via model.safetensors.index.json (pattern src/artifact/exl3_pack.cpp:173-194)
+ and SafetensorsFile::find/data (include/strata/artifact/safetensors.hpp:275-279); assert dtype BF16, shape {248320,2560} (verified in shard header), payload 1271398400 B. Upload one device copy;
+ build WeightTable via public set() (include/strata/core/weights.hpp:151) with WeightRef{data=dev,ne0=2560,ne1=248320,kind=Bf16InF32}. Load host copy via
+ NativeEmbed::load_safetensors(shards,2560,248320,err). Use mt19937 fixed seed, 256 ids rng()%248320 plus edges {0,248043,248044,248319}. Arm A: set_native_embed(nullptr), embed_row per id (:1257)
+ into outA. Arm B: set_native_embed(&ne), embed_row per id (now gather_one) into outB; optionally gather_dev batch into outC. Synchronize, copy D2H (pattern :515-516), memcmp A==B==C and vs host
+ widening of safetensors bytes (third arm catches a common-mode kernel bug). Negative checks on fresh NativeEmbed: load_safetensors with n_embd=2559 (not %256) and with n_vocab=248319 and an
+ F16-dtype synthetic must return false+err before allocation; mirror existing refusal in NativeEmbed::load src/core/native_head.cpp:152-166. Reset set_native_embed(nullptr) after.
+ CMake: add target_link_libraries(native_expert_parity PRIVATE strata_engine) (embed_row is in strata_engine, CMakeLists.txt:609-615, PUBLIC core+kernels) and register outside the CUDA-only gate:
+   if(STRATA_BUILD_TESTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP))
+     add_test(NAME native_expert_parity_exl3_embd_row COMMAND native_expert_parity --exl3-embd-row-parity ${STRATA_EXL3_EMBD_DIR})
+     set_tests_properties(native_expert_parity_exl3_embd_row PROPERTIES TIMEOUT 600)
+   endif()
+ Reviewer commands:
+   cmake -S . -B build-hip -DSTRATA_BUILD_TESTS=ON
+   cmake --build build-hip --target native_expert_parity -j
+   ./build-hip/native_expert_parity --exl3-embd-row-parity ../models/qwen38-flash-next-coder-pruned-exl3-2.5bpw
+   (ctest -R variant only works once the gate above is widened, or on CUDA.)
+
+ 4. CPU-only smoke worth having. (a) Layout-only mode before cudaStreamCreate (main creates stream at :558-559 today): open SafetensorsFile (mmap/header only, safetensors.hpp:216-279, no GPU), assert
+ BF16/{248320,2560}/nbytes==248320*5120, plus host-callable iq_row_bytes(30,2560)==5120 and embed_type_supported(30) (same asserts #290 makes at :491-492; plain host functions in
+ iq_kernels.cu:2881,2904). (b) Negative load refusals (wrong width/shape/F16) are CPU-only IF load_safetensors validates before cudaHostAlloc, as load() does (:152-166 before :168). Positive
+ tiny-table parity still needs a GPU (cudaMalloc launches, :506-514).
+
+ 5. Pitfalls to state in the test. Device ids: gather_dev/iq_embed_rows take int32_t* device tokens and index unchecked (iq_kernels.cu:2941) - garbage id is OOB. Host ids: gather_one/embed_row take
+ int64_t; canonical branch refuses token>=ne1 (layer.cpp:1268-1270) but the native branch checks only token<0 (:1260) and NativeEmbed exposes no n_vocab accessor - generate only [0,248320).
+ Invalid-id semantics differ by entry point: exl3_embed_gather_rows (device ids, prompt/verify paths) writes zeros (exl3.cu:5401-5406; include/strata/kernels/exl3.hpp:468), embed_row returns false,
+ gather_one reads OOB - parity is over valid ids only, test invalid behaviour separately if at all. Vocab padding: table/config vocab is 248320 (text_config vocab_size/hidden_size 248320/2560
+ verified) but vocab.json has 248044 entries (verified), so ids 248044..248319 are real padding rows of the table - use 248320 as bound and include the boundary. F16 vs BF16: canonical branch handles
+ both (kind flag, exl3.cu:5392-5393) but host iq path is BF16 type 30 only; embed_type_supported is is_iq(t)||t==30 (iq_kernels.cu:2881) and load refuses other types (native_head.cpp:153) - an F16
+ checkpoint must be refused, not widened with <<16. Note safetensors shape is [vocab,embd] rows-major whereas GGUF/engine shape is [n_embd,n_vocab] (weights.hpp:51-52 ne0 contiguous) - swapping them
+ is the classic wrong-width bug the negative check catches. Use memcmp, not float == (NaN payloads, cf. :498-499).
+
+ Verified by reading code/files above, including checkpoint header shape/dtype and vocab.json/config counts, and absence of load_safetensors. Not verified: anything run (read-only, no builds), HIP
+ mapped-alias runtime behaviour, or GPU-less execution of host functions inside the .cu TU.'
+
+ {"started":true,"status":"working","turn":0}
+
+ Took 0.2s
+
+
+
+ TASK B brief: row-parity gate (host-RAM vs VRAM token embedding)
+
+ 1. Model test and wiring. Model on check_bf16_embd, src/kernels/native_expert_parity.cpp:485-536, mode --bf16-embd dispatched :563-564. It asserts embed_type_supported(30) and iq_row_bytes(30,H)==2H
+    (:491-492), builds a random BF16 table, uses mt19937(290) ids and repeats/out-of-order rows, and memcmps GPU floats against host widening ((uint32)b<<16, :512,:521). CMake target
+    native_expert_parity CMakeLists.txt:2134-2137 is gated CUDA-or-HIP and links strata_kernels, strata_kernels_cpu, strata_artifact, GPU runtime. CTest registration is narrower: STRATA_BUILD_TESTS
+    AND STRATA_ENABLE_CUDA (:2145; bf16 test :2170), so on this HIP tree the binary builds but is not ctest-registered today. STRATA_BUILD_TESTS defaults OFF when tests/CMakeLists.txt is absent
+    (:102-106; verified absent) and build-hip/CMakeCache.txt has STRATA_BUILD_TESTS=OFF, HIP=ON, so a reviewer must pass -DSTRATA_BUILD_TESTS=ON. Model location is argv, not env: GGUF shard argv[1],
+    layers argv[2..] (:582-585); only env touched is STRATA_IQ_MT_MIN (:550).
+
+ 2. The two gathers; bit-exact over float out. Canonical embed_row (src/core/layer.cpp:1257-1274; decl include/strata/core/layer.hpp:523-524), Bf16InF32/F16InF32 branch:
+      const uint16_t* row = (const uint16_t*)w->data + (size_t)token * w->ne0;
+      exl3_embed_gather(row, w->ne0, w->kind==WeightKind::Bf16InF32, out_dev, stream);
+    whose kernel is BF16 via uint32 h<<16 then memcpy to float, else half2float (src/kernels/cuda/exl3.cu:5388-5393).
+    Host path dispatch embed_row:1259-1262 calls NativeEmbed::gather_one (src/core/native_head.cpp:231-232):
+      iq_dequant_f32(type_, (const uint8_t*)dev_ + (size_t)tokenrow_, n_embd_, out, stream);
+    and gather_dev (:227-228) calls iq_embed_rows(type_,dev_,row_,tokens,n_tok,n_embd_,out,stream). For BF16 type 30, iq_row_bytes==n2 (src/kernels/cuda/iq_kernels.cu:2904) and dq_bf16 does
+    __uint_as_float((uint32_t)x[j]<<16) (:2012-2014, via dq_dispatch case 30 :2057). Same pure widening, no rounding/arithmetic, so memcmp of the float buffers is bit-exact (as #290 proves vs host
+    reference).
+
+ 3. Smallest real-checkpoint test. Extend native_expert_parity.cpp with check_exl3_embd_row_parity(dir,s), mode --exl3-embd-row-parity <dir> (no new executable; plan step 1 load_safetensors is a
+    prerequisite, it does not exist yet in native_head.hpp/.cpp). Steps: resolve model.language_model.embed_tokens.weight via model.safetensors.index.json (pattern src/artifact/exl3_pack.cpp:173-194)
+    and SafetensorsFile::find/data (include/strata/artifact/safetensors.hpp:275-279); assert dtype BF16, shape {248320,2560} (verified in shard header), payload 1271398400 B. Upload one device copy;
+    build WeightTable via public set() (include/strata/core/weights.hpp:151) with WeightRef{data=dev,ne0=2560,ne1=248320,kind=Bf16InF32}. Load host copy via
+    NativeEmbed::load_safetensors(shards,2560,248320,err). Use mt19937 fixed seed, 256 ids rng()%248320 plus edges {0,248043,248044,248319}. Arm A: set_native_embed(nullptr), embed_row per id (:1257)
+    into outA. Arm B: set_native_embed(&ne), embed_row per id (now gather_one) into outB; optionally gather_dev batch into outC. Synchronize, copy D2H (pattern :515-516), memcmp A==B==C and vs host
+    widening of safetensors bytes (third arm catches a common-mode kernel bug). Negative checks on fresh NativeEmbed: load_safetensors with n_embd=2559 (not %256) and with n_vocab=248319 and an
+    F16-dtype synthetic must return false+err before allocation; mirror existing refusal in NativeEmbed::load src/core/native_head.cpp:152-166. Reset set_native_embed(nullptr) after.
+    CMake: add target_link_libraries(native_expert_parity PRIVATE strata_engine) (embed_row is in strata_engine, CMakeLists.txt:609-615, PUBLIC core+kernels) and register outside the CUDA-only gate:
+      if(STRATA_BUILD_TESTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP))
+     add_test(NAME native_expert_parity_exl3_embd_row COMMAND native_expert_parity --exl3-embd-row-parity ${STRATA_EXL3_EMBD_DIR})
+     set_tests_properties(native_expert_parity_exl3_embd_row PROPERTIES TIMEOUT 600)
+      endif()
+    Reviewer commands:
+      cmake -S . -B build-hip -DSTRATA_BUILD_TESTS=ON
+      cmake --build build-hip --target native_expert_parity -j
+      ./build-hip/native_expert_parity --exl3-embd-row-parity ../models/qwen38-flash-next-coder-pruned-exl3-2.5bpw
+      (ctest -R variant only works once the gate above is widened, or on CUDA.)
+
+ 4. CPU-only smoke worth having. (a) Layout-only mode before cudaStreamCreate (main creates stream at :558-559 today): open SafetensorsFile (mmap/header only, safetensors.hpp:216-279, no GPU), assert
+    BF16/{248320,2560}/nbytes==248320*5120, plus host-callable iq_row_bytes(30,2560)==5120 and embed_type_supported(30) (same asserts #290 makes at :491-492; plain host functions in
+    iq_kernels.cu:2881,2904). (b) Negative load refusals (wrong width/shape/F16) are CPU-only IF load_safetensors validates before cudaHostAlloc, as load() does (:152-166 before :168). Positive
+    tiny-table parity still needs a GPU (cudaMalloc launches, :506-514).
+
+ 5. Pitfalls to state in the test. Device ids: gather_dev/iq_embed_rows take int32_t* device tokens and index unchecked (iq_kernels.cu:2941) - garbage id is OOB. Host ids: gather_one/embed_row take
+    int64_t; canonical branch refuses token>=ne1 (layer.cpp:1268-1270) but the native branch checks only token<0 (:1260) and NativeEmbed exposes no n_vocab accessor - generate only [0,248320).
+    Invalid-id semantics differ by entry point: exl3_embed_gather_rows (device ids, prompt/verify paths) writes zeros (exl3.cu:5401-5406; include/strata/kernels/exl3.hpp:468), embed_row returns
+    false, gather_one reads OOB - parity is over valid ids only, test invalid behaviour separately if at all. Vocab padding: table/config vocab is 248320 (text_config vocab_size/hidden_size
+    248320/2560 verified) but vocab.json has 248044 entries (verified), so ids 248044..248319 are real padding rows of the table - use 248320 as bound and include the boundary. F16 vs BF16: canonical
+    branch handles both (kind flag, exl3.cu:5392-5393) but host iq path is BF16 type 30 only; embed_type_supported is is_iq(t)||t==30 (iq_kernels.cu:2881) and load refuses other types
+    (native_head.cpp:153) - an F16 checkpoint must be refused, not widened with <<16. Note safetensors shape is [vocab,embd] rows-major whereas GGUF/engine shape is [n_embd,n_vocab]
+    (weights.hpp:51-52 ne0 contiguous) - swapping them is the classic wrong-width bug the negative check catches. Use memcmp, not float == (NaN payloads, cf. :498-499).
+
+ Verified by reading code/files above, including checkpoint header shape/dtype and vocab.json/config counts, and absence of load_safetensors. Not verified: anything run (read-only, no builds), HIP
+ mapped-alias runtime behaviour, or GPU-less execution of host functions inside the .cu TU.
+
+
+ Task B brief delivered via hc send. No files were edited and no builds were run.
+
+ Observational memory: 2 repeated notices this run — observer skipping inferzero/qwen3.6-35b-a3b-mtp (cooldown — details in cooldown log) (×48); observer skipped — all candidates failed
+ (sessionFallback disabled, won't use main model) (×24)
+
+   Prompt Enhancer  anthropic/claude-opus-5-5 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/run/media/system/BigDrive/Strata/Strata-EXL3-embhost (amd-exl3-community)
+↑87k ↓14k R1.4M CH94.7% $0.021 (sub) 8.1%/1.0M (auto)                                                                                                                        (meta) muse-ember-1.1 • max
+bh O▕████████▏ P▕░░░░░░░░▏ X▕█░░░░░░░▏ ⠧ [observer] herdr 0.9.5

@@ -1,0 +1,29 @@
+TASK A - REVIEW (read-only; you do not edit).
+
+PROJECT: /run/media/system/BigDrive/Strata/Strata-EXL3-embhost (a COPY). Read only; never write under /run/media/system/BigDrive/Strata/Strata-EXL3-clean (the user's original tree).
+
+Review the change an implementer just made: hosting the EXL3 token embedding in pinned RAM behind STRATA_EXL3_EMB, default = today's behaviour.
+
+SOURCES OF TRUTH, read in this order: bench/results/2026-12-13-exl3-host-embedding/agents/coordinator-notes.md, then .../plan.md, then .../agents/taskA-researcher.txt and .../agents/taskA-implementer.txt.
+
+The change is exactly these files (diff them against the pristine original with `diff -u`):
+  docs/EXL3.md is NOT yours; review only:
+  include/strata/core/native_head.hpp
+  src/core/native_head.cpp
+  include/strata/artifact/exl3_pack.hpp
+  src/artifact/exl3_pack.cpp
+  src/program/generate.cpp
+
+CHECK, each with file:line evidence:
+1. NOTHING changes with STRATA_EXL3_EMB unset (and with =vram, and with --embd-vram): no load, skip == nullptr at all three Exl3Pack::build call sites, no new stderr line, no new allocation. This is the AGENTS.md rule - byte-identical default path. Trace every branch that reads the new Options field.
+2. The pinned-host sequence in load_safetensors is a faithful copy of load(): advise_willneed, cudaHostAlloc(Mapped|Portable), memcpy, cudaHostGetDevicePointer, the VRAM fallbacks with their messages, and the destructor's ownership (host_ vs dev_) staying correct on every path - especially the HIP no-alias path, which frees host_ and sets it null.
+3. The safetensors validation is the right way round: shape == {n_vocab, n_embd} (NOT the GGUF {n_embd, n_vocab}), dtype BF16, payload bytes == n_vocab*n_embd*2, n_embd%256==0, and a refusal BEFORE any allocation. Say what happens if the tensor is absent from every shard.
+4. The skip reaches all three builds and cannot free the wrong tensor: only the role whose engine name is exactly "token_embd.weight"; the EXL3 kGlobal loop untouched; --keep-canonical disables the host load; a non-empty --embd-gguf keeps today's behaviour.
+5. set_native_embed() is called before the primary build and before embed_row/prefill/verify consumers can run, and the pointer outlives the weight table and the engine (check the scope of the NativeEmbed object versus every user).
+6. The policy: flag beats env, auto|host|vram only (invalid value => exit 2), auto threshold reading STRATA_EXL3_EMB_MIN_MIB with a sane default and validation, and one stderr line that states where the table actually ended up.
+7. Multi-GPU / stage builds: no second copy is uploaded, and it is stated (comment or code) that the mapped alias is per-device.
+8. Style: matches the house comments (what and why, opt-in switch, measured numbers only where measured).
+
+You may run `bash -n`, greps, and read anything. You may run the build through /tmp/embhost-build.sh (it holds the flock; a build may already own it - just wait). Do NOT edit files, do NOT launch models, do NOT start subagents.
+
+REPORT (via hc send): PASS or FAIL per item 1-8 with file:line, then every defect you found ordered by severity, then anything the implementer left unverified. Under 450 words.

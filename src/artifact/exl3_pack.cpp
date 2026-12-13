@@ -659,7 +659,8 @@ bool exl3_geometry_from_config(const std::string& dir, ModelGeometry& g) {
     return any;
 }
 
-bool Exl3Pack::build(WeightTable& wt, std::string& err, void* stream, int layer_lo, int layer_hi) {
+bool Exl3Pack::build(WeightTable& wt, std::string& err, void* stream, int layer_lo, int layer_hi,
+                     const std::set<std::string>* skip) {
     (void) stream;
     Impl& im = *impl_;
     try {
@@ -676,8 +677,10 @@ bool Exl3Pack::build(WeightTable& wt, std::string& err, void* stream, int layer_
         auto add = [&](const RoleSpec& r, const std::string& hf, const std::string& engine) {
             staged.push_back({&r, hf, engine});
         };
+        // `skip` withholds a staged global role before arena sizing, so its bytes never allocate (the
+        // host-resident token embedding: STRATA_EXL3_EMB in generate.cpp); null is today's build.
         for (const RoleSpec& r : kGlobal)
-            if (!r.exl3) add(r, r.hf, r.engine);
+            if (!r.exl3 && !(skip != nullptr && skip->count(r.engine))) add(r, r.hf, r.engine);
         for (int layer = layer_lo; layer < layer_hi; ++layer) {
             const bool qsa = (layer % 4) == 3;
             auto for_each = [&](const RoleSpec* arr, size_t n) {

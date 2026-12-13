@@ -1,0 +1,24 @@
+TASK C - REVIEW (read-only; you do not edit).
+
+PROJECT: /run/media/system/BigDrive/Strata/Strata-EXL3-embhost (a COPY). Read only; never write under /run/media/system/BigDrive/Strata/Strata-EXL3-clean (the user's original tree).
+
+Review the A/B harness and the documentation paragraph an implementer just wrote for the STRATA_EXL3_EMB feature.
+
+SOURCES OF TRUTH: bench/results/2026-12-13-exl3-host-embedding/agents/coordinator-notes.md, then .../plan.md ("Measurement protocol"), then .../agents/taskC-researcher.txt and .../agents/taskC-implementer.txt.
+
+The change is exactly:
+  bench/results/2026-12-13-exl3-host-embedding/ab/ab.sh (new)
+  bench/results/2026-12-13-exl3-host-embedding/ab/README.md (new)
+  docs/EXL3.md (one paragraph; diff against the pristine original with `diff -u`)
+
+CHECK, each with file:line evidence:
+1. Correctness of the experiment: the two arms differ in NOTHING except env.STRATA_EXL3_EMB (and the per-run log path), each run is a fresh process, the whole script holds exactly one flock on ~/strata-bench.lock (no second outer lock), arms interleaved ABBA, 5 runs per arm, HOST=127.0.0.1, fixed prompt and fixed 256 output tokens, server stopped after each run.
+2. Template generation: the per-run config copies point at THIS copy (exe/cwd/log/tokenizer), never at Strata-EXL3-clean; the script asserts that; and the arm templates match plan.md's arms (--expert-cache auto, --prefill 256, DFlash2 on).
+3. The parse patterns match the real log lines. Verify each pattern against the quoted lines in the researcher brief and against the real files bench/results/2026-12-12-qwen38-pruned-rx9070/verification/fp16/control.log and .../verification/database-1a.log (note: that one is under verification/, not verification/fp16/). Flag any pattern that would silently produce an empty CSV cell.
+4. Failure behaviour: a run whose metrics fail to parse must be recorded as a failed row (non-zero exit, empty metric), never silently averaged away; the script must not overwrite a previous results.csv without saying so; and it must be safe to re-run.
+5. The README states the arms, how to run, and acceptance criteria that a reviewer can apply to the CSV alone (10 rows, 5 per arm, template diff limited to the one variable, slots delta >= 14, decode not slower, hit rate strictly better, identical ids hash on the greedy arm).
+6. The docs paragraph: states vram as the default and byte-identical, names the switch, gives the measured slot numbers with what they were measured on (RX 9070, 1.50 MiB/slot), states the extra pinned RAM, the VRAM fallback, and makes NO speed claim. Matches the file's voice and AGENTS.md rules.
+
+You may run `bash -n`, `--dry-run`, greps and read anything. Do NOT edit files, do NOT launch any model, do NOT run the benchmark, do NOT start subagents.
+
+REPORT (via hc send): PASS or FAIL per item 1-6 with file:line, then defects ordered by severity, then anything the implementer left unverified. Under 450 words.

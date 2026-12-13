@@ -1,0 +1,120 @@
+ 614:  target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
+ Took 0.0s
+
+
+ All signatures match headers. Validating the synthetic F16 fixture header parses as JSON.
+
+
+ ctx_execute language="python" code="import json\nhdr='{\"model.language_model.embed_tokens.weight\":{\"dtype\...
+ {'dtype': 'F16', 'shape': [4, 256], 'data_offsets': [0, 2048]} payload 2048 == 4*256*2 2048
+ real payload ok True 2559%256 255
+
+
+
+
+ read CMakeLists.txt:2163-2182
+
+
+
+ $ grep -n "enable_testing\|include(CTest" CMakeLists.txt | head
+
+ ... (2 earlier lines, ctrl+o to expand)
+ 641:    enable_testing()
+ 668:    enable_testing()
+ 676:    enable_testing()
+ 789:    enable_testing()
+ 2293:  enable_testing()
+
+ Took 0.0s
+
+
+
+ $ printenv HC_TERMINAL_ID; which hc; hc --help 2>&1 | head -n 20
+
+ ... (17 earlier lines, ctrl+o to expand)
+   keep <t> [--off]            recover lost terminals in place (also run --keep)
+                               signal death recovers too; streams end on loss, reattach
+
+ Talk to programs
+   send <t> <text>             paste text and press enter
+
+ Took 0.0s
+
+
+ Resolving a conflict between the task instruction to report to $HC_TERMINAL_ID and the header instruction to send to t4c.
+
+
+ $ grep -n "exl3_model.hpp\|safetensors.hpp\|core/layer.hpp\|core/native_head.hpp\|<filesystem>\|exl3-embd-layout <dir>\|exl3-embd-row-parity <dir>" src/kernels/native_expert_parity.cpp; awk 'NR>=795
+ && NR<=845 && (/^}/||/^int main/||/namespace/)' src/kernels/native_expert_parity.cpp; grep -n "^}" src/kernels/native_expert_parity.cpp | tail -n 8
+
+ ... (12 earlier lines, ctrl+o to expand)
+ 605:}
+ 625:}
+ 794:}
+ 796:}  // namespace
+ 886:}
+
+ Took 0.0s
+
+
+ Final line ranges for the report.
+
+
+ read src/kernels/native_expert_parity.cpp:35-48
+
+
+ Summarizing a technical report on native expert parity test implementation and CMake configuration with validation checks.
+
+ Adding HIP environment and path requirements plus unverified runtime and compilation checks.
+
+
+ write /tmp/taskb-report.txt
+
+ TASK B done (row-parity gate; no build run, per policy).
+
+ Files: src/kernels/native_expert_parity.cpp — usage/includes 6-7,15-44; shard resolver + header check + synthetic-F16 fixture 548-605; --exl3-embd-layout 608-625; --exl3-embd-row-parity 629-794;
+ main dispatch 798-841 (layout before any stream/device). CMakeLists.txt:2137 adds strata_engine to native_expert_parity; 2172-2178 registers native_expert_parity_exl3_embd_row (TIMEOUT 600) outside
+ the CUDA-only gate, guarded by STRATA_EXL3_EMBD_DIR so a default configure is unchanged.
+
+ Arms (261 rows: 256 mt19937(20261213) + edges 0, 248043, 248044, 248076, n_vocab-1): A canonical VRAM embed_row (set_native_embed(nullptr)) vs B embed_row on the load_safetensors table (gather_one)
+ vs C gather_dev batched, plus host widening of the safetensors bytes; memcmp, one-line PASS/FAIL with first row/token/column. Negatives before allocation: n_embd-1, n_vocab-1, synthetic F16 [4,256]
+ — all must be refused. Layout arm: BF16, {n_vocab,n_embd}, payload=n_vocab*5120, iq_row_bytes(30,n)==2n, embed_type_supported(30); header only, no GPU.
+
+ Reviewer (separate folder, NOT build-hip; coordinator's HIP configure env/flags):
+ cmake -S . -B build-hip-tests -DSTRATA_BUILD_TESTS=ON -DSTRATA_EXL3_EMBD_DIR=$PWD/../models/qwen38-flash-next-coder-pruned-exl3-2.5bpw
+ cmake --build build-hip-tests --target native_expert_parity -j
+ ./build-hip-tests/native_expert_parity --exl3-embd-layout ../models/qwen38-flash-next-coder-pruned-exl3-2.5bpw
+ ... (4 more lines, 14 total, ctrl+o to expand)
+
+
+
+ $ wc -w /tmp/taskb-report.txt; hc send t4c "$(cat /tmp/taskb-report.txt)"
+
+ 204 /tmp/taskb-report.txt
+ {"started":true,"status":"done","turn":22}
+
+ Took 0.2s
+
+
+ Task B implemented and reported to coordinator via hc send t4c (204 words).
+
+ Changes:
+ - src/kernels/native_expert_parity.cpp: --exl3-embd-layout (CPU-only, dispatched before stream creation) and --exl3-embd-row-parity modes, with shard resolution via model.safetensors.index.json,
+   canonical-vs-host arms (A/B/C + host widening, memcmp), edge/random ids, and pre-allocation negative checks (bad width, bad vocab, synthetic F16).
+ - CMakeLists.txt:2137,2172-2178: links strata_engine; registers native_expert_parity_exl3_embd_row (TIMEOUT 600) outside the CUDA-only gate, guarded by STRATA_EXL3_EMBD_DIR.
+
+ No build was run per policy; verification was re-reading against anchors, grepping every called symbol's exact signature, and checking the checkpoint header/added-token edges. Reviewer commands
+ (separate build-hip-tests folder) are in the hc report.
+
+ Observational memory: 5 repeated notices this run — observer skipping inferzero/qwen3.6-35b-a3b-mtp (cooldown — details in cooldown log) (×36); observer skipped — all candidates failed
+ (sessionFallback disabled, won't use main model) (×26); observer skipping inferzero/qwen3.6-35b-a3b-mtp (cooldown — details in cooldown log) (×12); observer skipping inferzero/qwen3.6-35b-a3b-mtp
+ (cooldown — details in cooldown log) (×2); observer skipping inferzero/qwen3.6-35b-a3b-mtp (cooldown — details in cooldown log) (×2)
+
+   Prompt Enhancer  anthropic/claude-opus-5-5 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/run/media/system/BigDrive/Strata/Strata-EXL3-embhost (amd-exl3-community)
+↑127k ↓33k R5.2M CH99.9% $0.050 (sub) 11.8%/1.0M (auto)                                                                                                                      (meta) muse-ember-1.1 • max
+bh O▕████████▏ P▕░░░░░░░░▏ X▕█░░░░░░░▏ herdr 0.9.5

@@ -3,6 +3,8 @@
 //     build/native_expert_parity <shard.gguf> [layer ...]     real rows (a split model's shards are found by name)
 //     build/native_expert_parity --synthetic GU/DOWN ...      random weights quantized by ggml (e.g. q4_K/q5_1)
 //     build/native_expert_parity --q5_1-min                   the Q5_1 min term on crafted activations
+//     build/native_expert_parity --exl3-embd-layout <dir>     the EXL3 embedding's safetensors header only (no GPU)
+//     build/native_expert_parity --exl3-embd-row-parity <dir> host-RAM vs VRAM embedding rows, bit for bit
 //
 // (a) float reference: ggml's own dequantizer (`to_float`) and a float SwiGLU expert, (b) the CPU path
 // (ggml-cpu vec_dot with its quantized activations), (c) the GPU path (`native_expert_grouped`, q8_1
@@ -10,7 +12,9 @@
 // twice, with the kernels that decode a weight part once for all entries and with the per-entry ones: bitwise equal.
 // (d) the GPU dequantizers of the prompt path and the embedding against `to_float` (Q8_0: bit for bit).
 // The synthetic mode and (d) follow eddoursul/Strata 8029fa9.
+#include "strata/artifact/exl3_model.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/artifact/safetensors.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/iq_avx512.hpp"
@@ -19,6 +23,8 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "ggml-cpu.h"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/core/layer.hpp"
+#include "strata/core/native_head.hpp"
 
 #include "ggml.h"
 
@@ -31,8 +37,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <memory>
 #include <random>
+#include <sstream>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace cpu = strata::kernels::cpu;
@@ -535,6 +546,268 @@ int check_bf16_embd(cudaStream_t s) {
     return failures;
 }
 
+// EXL3 host embedding (plan correctness gate 1): `model.language_model.embed_tokens.weight` held in pinned host
+// RAM (NativeEmbed::load_safetensors) must gather byte-identical rows to the canonical VRAM table.  HF stores
+// the tensor [n_vocab, n_embd] BF16 row-major - already the engine's memory image (ne0 = n_embd contiguous) -
+// so both arms read the same bytes through different kernels (exl3_embed_gather vs iq_dequant_f32 /
+// iq_embed_rows, all pure widenings of a BF16 bit pattern: memcmp, never float ==, cf. #290 above).
+struct Exl3EmbTable {
+    std::unique_ptr<strata::SafetensorsFile> file;   // owns the mapping `tensor`'s bytes sit in
+    strata::StTensor tensor;
+    std::string shard;
+};
+// Resolve the tensor through model.safetensors.index.json (the pattern of Exl3Pack::Impl in
+// src/artifact/exl3_pack.cpp) and open the shard that holds it; the header is parsed, no payload is read yet.
+bool resolve_exl3_embed(const std::string& dir, Exl3EmbTable& out, std::string& err) {
+    try {
+        std::ifstream in(dir + "/model.safetensors.index.json", std::ios::binary);
+        if (!in) { err = "cannot open " + dir + "/model.safetensors.index.json"; return false; }
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        const auto weight_map = strata::exl3_detail::parse_weight_map(ss.str());
+        const auto it = weight_map.find("model.language_model.embed_tokens.weight");
+        if (it == weight_map.end()) { err = "model.language_model.embed_tokens.weight is not in the index"; return false; }
+        out.shard = dir + "/" + it->second;
+        out.file = std::make_unique<strata::SafetensorsFile>(out.shard);
+        const strata::StTensor* t = out.file->find("model.language_model.embed_tokens.weight");
+        if (t == nullptr) { err = "model.language_model.embed_tokens.weight is not in " + out.shard; return false; }
+        out.tensor = *t;
+        return true;
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+}
+// This checkpoint: BF16 [248320, 2560], 5120 payload bytes a row.  n_vocab / n_embd come from the header itself.
+bool exl3_embed_header_ok(const strata::StTensor& t, int64_t& n_vocab, int64_t& n_embd) {
+    n_vocab = t.shape.size() == 2 ? t.shape[0] : 0;
+    n_embd = t.shape.size() == 2 ? t.shape[1] : 0;
+    return t.dtype == "BF16" && t.shape.size() == 2 && n_vocab > 0 && n_embd > 0 && n_embd % 256 == 0 &&
+           t.nbytes() == (size_t) n_vocab * 5120;
+}
+// A minimal F16 safetensors file ([4, 256]) for the dtype refusal below; the loader must refuse it on dtype
+// alone, before any allocation, exactly as it refuses the wrong width and the wrong vocabulary.
+bool write_f16_embed_synthetic(std::string& path) {
+    std::error_code ec;
+    const auto tmp = std::filesystem::temp_directory_path(ec);
+    if (ec) return false;
+    path = (tmp / "native_expert_parity_exl3_embd_f16.safetensors").string();
+    const std::string hdr = "{\"model.language_model.embed_tokens.weight\":"
+                            "{\"dtype\":\"F16\",\"shape\":[4,256],\"data_offsets\":[0,2048]}}";
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    const uint64_t n = hdr.size();
+    out.write((const char*) &n, sizeof n);
+    out.write(hdr.data(), (std::streamsize) hdr.size());
+    const std::vector<uint8_t> zeros(2048, 0);
+    out.write((const char*) zeros.data(), (std::streamsize) zeros.size());
+    return out.good();
+}
+// CPU-only smoke test (dispatched in main before any stream exists): the safetensors header plus the BF16
+// row-bytes contract the host gather relies on - iq_row_bytes(30, n) == 2n and type 30 embed-supported (#290).
+int check_exl3_embd_layout(const std::string& dir) {
+    Exl3EmbTable emb;
+    std::string err;
+    if (!resolve_exl3_embed(dir, emb, err)) {
+        std::printf("exl3 embd layout: FAIL - %s\n", err.c_str());
+        return 1;
+    }
+    int64_t n_vocab = 0, n_embd = 0;
+    const bool head_ok = exl3_embed_header_ok(emb.tensor, n_vocab, n_embd);
+    const bool type_ok = strata::kernels::embed_type_supported(30);   // 30 = BF16
+    const size_t row = n_embd > 0 ? strata::kernels::iq_row_bytes(30, n_embd) : 0;
+    const bool ok = head_ok && type_ok && row == (size_t) n_embd * 2;
+    std::printf("exl3 embd layout: %s - dtype %s shape [%lld, %lld] payload %zu B (n_vocab*5120 = %lld), "
+                "iq_row_bytes(30, %lld) = %zu, embed_type_supported(30) = %d\n",
+                ok ? "PASS" : "FAIL", emb.tensor.dtype.c_str(), (long long) n_vocab, (long long) n_embd,
+                emb.tensor.nbytes(), (long long) (n_vocab * 5120), (long long) n_embd, row, (int) type_ok);
+    return ok ? 0 : 1;
+}
+// The row-parity gate.  Arm A: set_native_embed(nullptr) + core::embed_row over one canonical device copy.
+// Arm B: set_native_embed(&ne) + embed_row (the host table's gather_one), plus ne.gather_dev batched (arm C).
+// All three must match each other and a host widening of the safetensors bytes, bit for bit.
+int check_exl3_embd_row_parity(const std::string& dir, cudaStream_t s) {
+    constexpr int kBf16 = 30;
+    Exl3EmbTable emb;
+    std::string err;
+    if (!resolve_exl3_embed(dir, emb, err)) {
+        std::printf("exl3 embd row parity: FAIL - %s\n", err.c_str());
+        return 1;
+    }
+    int64_t n_vocab = 0, n_embd = 0;
+    if (!exl3_embed_header_ok(emb.tensor, n_vocab, n_embd)) {
+        std::printf("exl3 embd row parity: FAIL - dtype %s shape [%lld, %lld] payload %zu B, want BF16 "
+                    "[n_vocab, n_embd] with n_vocab*5120 payload bytes\n",
+                    emb.tensor.dtype.c_str(), (long long) n_vocab, (long long) n_embd, emb.tensor.nbytes());
+        return 1;
+    }
+    const size_t bytes = emb.tensor.nbytes();
+    // Refusals first, before anything is allocated: a width that is not a whole number of 256-value rows, a
+    // wrong vocabulary, and a non-BF16 (synthesised F16) dtype must each be refused with an error.
+    int failures = 0;
+    {
+        strata::core::NativeEmbed bad;
+        std::string e;
+        if (bad.load_safetensors({emb.shard}, n_embd - 1, n_vocab, e) || e.empty()) {
+            std::printf("exl3 embd row parity: FAIL - n_embd %lld (not a multiple of 256) was not refused\n",
+                        (long long) (n_embd - 1));
+            ++failures;
+        }
+    }
+    {
+        strata::core::NativeEmbed bad;
+        std::string e;
+        if (bad.load_safetensors({emb.shard}, n_embd, n_vocab - 1, e) || e.empty()) {
+            std::printf("exl3 embd row parity: FAIL - n_vocab %lld was not refused\n", (long long) (n_vocab - 1));
+            ++failures;
+        }
+    }
+    {
+        std::string tmp;
+        if (!write_f16_embed_synthetic(tmp)) {
+            std::printf("exl3 embd row parity: FAIL - could not synthesise the F16 refusal fixture\n");
+            ++failures;
+        } else {
+            strata::core::NativeEmbed bad;
+            std::string e;
+            if (bad.load_safetensors({tmp}, 256, 4, e) || e.empty()) {
+                std::printf("exl3 embd row parity: FAIL - an F16 embedding was not refused\n");
+                ++failures;
+            }
+            std::remove(tmp.c_str());
+        }
+    }
+    if (failures) return failures;
+    // Fixed-seed ids: 256 random rows plus the edges - 0, this checkpoint's last vocab.json id (248043), its
+    // first and last added-token ids (248044..248076, tokenizer_config.json) and the table's last row.  Valid
+    // ids only: gather_dev indexes unchecked and gather_one bounds only below, so parity is over [0, n_vocab).
+    std::vector<int64_t> ids;
+    ids.reserve(256 + 5);
+    std::mt19937 rng(20261213);
+    for (int i = 0; i < 256; ++i) ids.push_back((int64_t) (rng() % (uint64_t) n_vocab));
+    const int64_t edges[] = {0, 248043, 248044, 248076, n_vocab - 1};
+    for (const int64_t e : edges)
+        if (e >= 0 && e < n_vocab) ids.push_back(e);
+    const int64_t n_ids = (int64_t) ids.size();
+    std::vector<int32_t> tok32(ids.size());
+    for (size_t i = 0; i < ids.size(); ++i) tok32[i] = (int32_t) ids[i];
+    // Host reference: widen the safetensors bytes themselves (catches a bug both GPU arms could share).
+    auto widen = [](uint16_t b) { const uint32_t u = (uint32_t) b << 16; float f; std::memcpy(&f, &u, 4); return f; };
+    const uint16_t* host_table = (const uint16_t*) emb.file->data(emb.tensor);
+    std::vector<float> ref((size_t) (n_ids * n_embd));
+    for (int64_t r = 0; r < n_ids; ++r)
+        for (int64_t d = 0; d < n_embd; ++d)
+            ref[(size_t) (r * n_embd + d)] = widen(host_table[(size_t) (ids[(size_t) r] * n_embd + d)]);
+    // One canonical device copy, entered in a WeightTable exactly as the EXL3 loader stages token_embd.weight.
+    void* dev = nullptr;
+    float *dA = nullptr, *dB = nullptr, *dC = nullptr;
+    int32_t* dtok = nullptr;
+    cudaMalloc(&dev, bytes);
+    cudaMalloc((void**) &dA, (size_t) (n_ids * n_embd) * 4);
+    cudaMalloc((void**) &dB, (size_t) (n_ids * n_embd) * 4);
+    cudaMalloc((void**) &dC, (size_t) (n_ids * n_embd) * 4);
+    cudaMalloc((void**) &dtok, ids.size() * 4);
+    auto free_all = [&]() { cudaFree(dev); cudaFree(dA); cudaFree(dB); cudaFree(dC); cudaFree(dtok); };
+    if (dev == nullptr || dA == nullptr || dB == nullptr || dC == nullptr || dtok == nullptr) {
+        // A full card is the usual cause: the table's canonical copy alone is ~1.2 GB. Say so, instead of
+        // letting embed_row report a null output pointer as an invalid embedding.
+        size_t free_b = 0, total_b = 0;
+        (void) cudaMemGetInfo(&free_b, &total_b);
+        std::printf("exl3 embd row parity: FAIL - cudaMalloc of the canonical copy "
+                    "failed: %.0f MiB free of %.0f MiB (another process on this GPU?)\n",
+                    (double) free_b / 1048576.0, (double) total_b / 1048576.0);
+        free_all();
+        return 1;
+    }
+    if (cudaMemcpy(dev, emb.file->data(emb.tensor), bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(dtok, tok32.data(), tok32.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+        std::printf("exl3 embd row parity: FAIL - the H2D copies of the canonical table / ids did not complete\n");
+        free_all();
+        return 1;
+    }
+    strata::core::WeightTable wt;
+    strata::core::WeightRef wref;
+    wref.data = dev;
+    wref.bytes = bytes;
+    wref.ne0 = n_embd;
+    wref.ne1 = n_vocab;
+    wref.elements = (uint64_t) (n_vocab * n_embd);
+    wref.kind = strata::core::WeightKind::Bf16InF32;
+    wt.set("token_embd.weight", wref);
+    strata::core::ModelGeometry g;
+    g.n_embd = n_embd;
+    g.n_vocab = n_vocab;
+    strata::core::NativeEmbed ne;
+    if (!ne.load_safetensors({emb.shard}, n_embd, n_vocab, err)) {
+        std::printf("exl3 embd row parity: FAIL - load_safetensors: %s\n", err.c_str());
+        free_all();
+        return 1;
+    }
+    if (ne.type() != kBf16 || ne.n_vocab() != n_vocab || ne.row_bytes() != (size_t) n_embd * 2 ||
+        ne.device() == nullptr) {
+        std::printf("exl3 embd row parity: FAIL - accessors: type %d, n_vocab %lld, row_bytes %zu, device %p\n",
+                    ne.type(), (long long) ne.n_vocab(), ne.row_bytes(), (void*) ne.device());
+        free_all();
+        return 1;
+    }
+    bool launch_ok = true;
+    strata::core::set_native_embed(nullptr);   // arm A: the canonical VRAM table through embed_row
+    for (int64_t r = 0; r < n_ids && launch_ok; ++r) {
+        if (!strata::core::embed_row(wt, g, ids[(size_t) r], dA + (size_t) (r * n_embd), s, err)) {
+            std::printf("exl3 embd row parity: FAIL - arm A embed_row(token %lld): %s\n",
+                        (long long) ids[(size_t) r], err.c_str());
+            launch_ok = false;
+        }
+    }
+    if (launch_ok) {
+        strata::core::set_native_embed(&ne);   // arm B: the host table through embed_row (gather_one)
+        for (int64_t r = 0; r < n_ids && launch_ok; ++r) {
+            if (!strata::core::embed_row(wt, g, ids[(size_t) r], dB + (size_t) (r * n_embd), s, err)) {
+                std::printf("exl3 embd row parity: FAIL - arm B embed_row(token %lld): %s\n",
+                            (long long) ids[(size_t) r], err.c_str());
+                launch_ok = false;
+            }
+        }
+        if (launch_ok) ne.gather_dev(dtok, n_ids, dC, s);   // arm C: the host table batched (iq_embed_rows)
+        strata::core::set_native_embed(nullptr);
+    }
+    cudaStreamSynchronize(s);
+    if (!launch_ok) { free_all(); return 1; }
+    std::vector<float> A((size_t) (n_ids * n_embd)), B((size_t) (n_ids * n_embd)), C((size_t) (n_ids * n_embd));
+    cudaMemcpy(A.data(), dA, A.size() * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(B.data(), dB, B.size() * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(C.data(), dC, C.size() * 4, cudaMemcpyDeviceToHost);
+    free_all();
+    // First differing row and column over B, C and the host widening, in that order.
+    const std::vector<float>* arms[3] = {&B, &C, &ref};
+    const char* arm_names[3] = {"host embed_row", "host gather_dev", "host widening"};
+    int64_t bad_row = -1, bad_col = -1;
+    const char* bad_arm = nullptr;
+    const float* bad_vals = nullptr;
+    for (int a = 0; a < 3 && bad_row < 0; ++a) {
+        for (int64_t r = 0; r < n_ids && bad_row < 0; ++r)
+            for (int64_t d = 0; d < n_embd; ++d) {
+                const size_t at = (size_t) (r * n_embd + d);
+                if (std::memcmp(&A[at], &(*arms[a])[at], 4) != 0) {
+                    bad_row = r; bad_col = d; bad_arm = arm_names[a]; bad_vals = arms[a]->data();
+                    break;
+                }
+            }
+    }
+    if (bad_row >= 0) {
+        const size_t at = (size_t) (bad_row * n_embd + bad_col);
+        std::printf("exl3 embd row parity: FAIL - %s first differs from arm A at gathered row %lld (token %lld) "
+                    "column %lld: arm A %.9g, %s %.9g\n",
+                    bad_arm, (long long) bad_row, (long long) ids[(size_t) bad_row], (long long) bad_col,
+                    (double) A[at], bad_arm, (double) bad_vals[at]);
+        return 1;
+    }
+    std::printf("exl3 embd row parity: PASS - %lld rows byte-identical (canonical == host embed_row == host "
+                "gather_dev == host widening, host_resident=%d)\n",
+                (long long) n_ids, (int) ne.host_resident());
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -543,7 +816,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "usage: native_expert_parity <shard.gguf> [layer ...]\n"
                              "       native_expert_parity --synthetic GU/DOWN ...   (ggml type names, e.g. q4_K/q5_1)\n"
                              "       native_expert_parity --q5_1-min\n"
-                             "       native_expert_parity --bf16-embd\n");
+                             "       native_expert_parity --bf16-embd\n"
+                             "       native_expert_parity --exl3-embd-layout <exl3-model-dir>\n"
+                             "       native_expert_parity --exl3-embd-row-parity <exl3-model-dir>\n");
         return 2;
     }
     // #152's width check tests the opt-in rule (the multi-token kernels from one token on)
@@ -555,13 +830,28 @@ int main(int argc, char** argv) {
 #endif
     }
     int failures = 0;
+    const std::string mode = argv[1];
+    if (mode == "--exl3-embd-layout") {   // header only: dispatched before any stream or device exists
+        if (argc < 3) {
+            std::fprintf(stderr, "usage: native_expert_parity --exl3-embd-layout <exl3-model-dir>\n");
+            return 2;
+        }
+        failures += check_exl3_embd_layout(argv[2]);
+        std::printf("native_expert_parity: %d failures\n", failures);
+        return failures ? 1 : 0;
+    }
     cudaStream_t s;
     cudaStreamCreate(&s);
-    const std::string mode = argv[1];
     if (mode == "--q5_1-min") {
         failures += check_q5_1_min(s);
     } else if (mode == "--bf16-embd") {
         failures += check_bf16_embd(s);
+    } else if (mode == "--exl3-embd-row-parity") {
+        if (argc < 3) {
+            std::fprintf(stderr, "usage: native_expert_parity --exl3-embd-row-parity <exl3-model-dir>\n");
+            return 2;
+        }
+        failures += check_exl3_embd_row_parity(argv[2], s);
     } else if (mode == "--synthetic") {
         for (int i = 2; i < argc; ++i) {
             const std::string arg = argv[i];

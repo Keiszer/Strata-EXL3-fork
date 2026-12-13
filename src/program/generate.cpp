@@ -454,6 +454,10 @@ struct Options {
     std::string native_preset;
     /// The token embedding from this GGUF instead of --native's (tools/embd_bf16_pack.py: BF16 as shipped)
     std::string embd_gguf;
+    /// EXL3 token embedding placement (opt-in): empty (the default with nothing set, = vram, today's
+    /// behaviour), auto, host or vram (--embd-host / --embd-vram, else STRATA_EXL3_EMB). `auto` keeps
+    /// the table in pinned host RAM only when it is at least STRATA_EXL3_EMB_MIN_MIB (default 128) MiB.
+    std::string exl3_emb;
     /// Plan v0.3 P2: how the n-gram table is read. Direct (default) = unbuffered SSD reads, table never in RAM.
     std::string ple_io = "direct";
     bool ple_io_explicit = false;      ///< --ple-io was given: the engine only warns when direct measures slow
@@ -842,6 +846,10 @@ void usage() {
                  "  --native-head-gguf PATH  native Q5_K head from model shard 1; requires --stream-token\n"
                  "  --embd-gguf PATH     the token embedding from this GGUF instead of --native's (tools/embd_bf16_pack.py:\n"
                  "                       BF16 as the checkpoint ships it; mapped host memory, no VRAM)\n"
+                 "  --embd-host          EXL3 only: the token embedding in pinned host RAM instead of VRAM\n"
+                 "                       (STRATA_EXL3_EMB=host; auto = host only at >= STRATA_EXL3_EMB_MIN_MIB,\n"
+                 "                       default 128 MiB; the freed VRAM goes to the expert cache)\n"
+                 "  --embd-vram          EXL3 only: the token embedding in VRAM (the default; STRATA_EXL3_EMB=vram)\n"
                  "  --native-dense-gguf PATH native GDN/QSA/shared projections; repeat for each source model shard\n"
                  "  --expert-cache-cpu-order  experimental GPU expert reduction matching CPU order\n"
                  "  --max-new N          tokens to generate (default 16)\n"
@@ -2904,6 +2912,8 @@ int main(int argc, char** argv) {
         else if (a == "--native") o.native_preset = next("--native");
         else if (a == "--native-head-gguf") o.native_head_gguf = next("--native-head-gguf");
         else if (a == "--embd-gguf") o.embd_gguf = next("--embd-gguf");
+        else if (a == "--embd-host") o.exl3_emb = "host";
+        else if (a == "--embd-vram") o.exl3_emb = "vram";
         else if (a == "--native-dense-gguf") o.native_dense_gguf.push_back(next("--native-dense-gguf"));
         else if (a == "--no-capture") o.no_capture = true;
         else if (a == "--no-pool") o.no_pool = true;
@@ -3236,6 +3246,18 @@ int main(int argc, char** argv) {
             return 2;
         }
         }
+    }
+    // EXL3 token embedding placement (opt-in; nothing set = vram = today's behaviour): a flag beats
+    // STRATA_EXL3_EMB, and `auto` resolves at the load site below by table size. Anything else is a typo
+    // the user should hear about now, not a silently ignored switch (the --host-core style above) - but
+    // only under --exl3, where the switch means something; a GGUF/native-pack run ignores it entirely.
+    if (o.exl3_emb.empty())
+        if (const char* v = strata::core::exl3_env("STRATA_EXL3_EMB")) o.exl3_emb = v;
+    if (!o.exl3_dir.empty() && !o.exl3_emb.empty() && o.exl3_emb != "auto" && o.exl3_emb != "host" &&
+        o.exl3_emb != "vram") {
+        std::fprintf(stderr, "strata generate: unknown --embd-host/--embd-vram/STRATA_EXL3_EMB value '%s' "
+                             "(expected auto, host or vram)\n", o.exl3_emb.c_str());
+        return 2;
     }
     // --draft dflash2's own argument gate, BEFORE any weights load, GPU allocation or the flag
     // normalization below: the checks that need no other flag's state live here, and the flag
@@ -4248,6 +4270,77 @@ int main(int argc, char** argv) {
                      strata::ggml_type_name((uint32_t) native_embed.type()), (double) native_embed.bytes() / 1048576.0,
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - embed_t0).count());
     }
+    // EXL3 token embedding in pinned host RAM (opt-in: --embd-host / STRATA_EXL3_EMB=host|auto; unset or
+    // =vram, --keep-canonical and --embd-gguf keep today's VRAM table byte-identically). The table is read
+    // once per token, so 1184 MiB pinned (248320 x 2560 BF16, measured on the 2.5 bpw Coder-pruned model)
+    // buys about 16.8 expert slots/layer at 1.50 MiB per slot. It loads here, before every EXL3 build, and
+    // the same skip set goes to all three builds: kGlobal is staged regardless of the layer range, so a
+    // stage or the prefill pipe would otherwise upload its own copy of a table only the primary embeds from.
+    // The mapped alias belongs to the device current at load time (the primary) and has not been checked
+    // per device, so `auto` (not an explicit host) stays in VRAM on a multi-GPU launch - stages or peer.
+    const std::set<std::string> exl3_emb_skip{"token_embd.weight"};
+    const std::set<std::string>* exl3_emb_skip_ptr = nullptr;
+    if (!o.exl3_dir.empty() && !native_pack && o.embd_gguf.empty() && !o.keep_canonical &&
+        !o.exl3_emb.empty() && o.exl3_emb != "vram") {
+        bool want_host = o.exl3_emb == "host";
+        if (!want_host) {   // auto: host only when the table is big enough to buy expert slots
+            int64_t min_mib = 128;
+            if (const char* v = strata::core::exl3_env("STRATA_EXL3_EMB_MIN_MIB")) {
+                const size_t len = std::strlen(v);
+                const auto parsed = std::from_chars(v, v + len, min_mib);
+                if (parsed.ec != std::errc{} || parsed.ptr != v + len || min_mib < 0 ||
+                    min_mib > INT64_MAX / (1024 * 1024)) {
+                    std::fprintf(stderr, "STRATA_EXL3_EMB_MIN_MIB needs a nonnegative integer within range (got \"%s\")\n", v);
+                    return 2;
+                }
+            }
+            want_host = (uint64_t) g.n_vocab * (uint64_t) g.n_embd * 2 >= (uint64_t) min_mib << 20;
+            if (want_host && (multi_gpu || o.peer_device >= 1)) {
+                want_host = false;
+                std::fprintf(stderr, "strata generate: EXL3 token embedding stays in VRAM under auto on a "
+                                     "multi-GPU launch (the mapped alias is per-device and unchecked there); "
+                                     "STRATA_EXL3_EMB=host forces pinned host RAM\n");
+            }
+        }
+        if (want_host) {
+            std::vector<std::string> shards;
+            // The checkpoint's own index names the shard holding the tensor (the Exl3Pack pattern); a
+            // directory scan by extension would also pick up a stray *.safetensors beside the checkpoint.
+            // No usable index (single-file checkpoint) falls back to that scan.
+            {
+                std::ifstream in(o.exl3_dir + "/model.safetensors.index.json", std::ios::binary);
+                if (in) {
+                    std::ostringstream ss; ss << in.rdbuf();
+                    try {
+                        const auto wm = strata::exl3_detail::parse_weight_map(ss.str());
+                        if (const auto it = wm.find("model.language_model.embed_tokens.weight");
+                            it != wm.end())
+                            shards.push_back(o.exl3_dir + "/" + it->second);
+                    } catch (const std::exception&) {
+                        shards.clear();
+                    }
+                }
+            }
+            if (shards.empty()) {
+                std::error_code ec;
+                for (const auto& e : std::filesystem::directory_iterator(o.exl3_dir, ec))
+                    if (e.path().extension() == ".safetensors") shards.push_back(e.path().string());
+                std::sort(shards.begin(), shards.end());
+            }
+            if (!native_embed.load_safetensors(shards, g.n_embd, g.n_vocab, err)) {
+                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                if (o.exl3_emb == "host") return 1;   // host is explicit: no table, no run
+                err.clear();   // auto falls through to today's VRAM table (no skip, no native embed)
+            } else {
+                strata::core::set_native_embed(&native_embed);
+                exl3_emb_skip_ptr = &exl3_emb_skip;
+                std::fprintf(stderr, "strata generate: EXL3 token embedding %.0f MiB in %s; "
+                                     "STRATA_EXL3_EMB=vram keeps it in VRAM\n",
+                             (double) native_embed.bytes() / 1048576.0,
+                             native_embed.host_resident() ? "pinned host RAM (freed for the expert cache)" : "VRAM");
+            }
+        }
+    }
     // Plan v0.3 P1: tensors served in native form are not also loaded in canonical form (~2.7 GB of VRAM back
     // to the expert cache with --native).  `--keep-canonical` loads both, as before.
     std::set<std::string> skip;
@@ -4366,7 +4459,8 @@ int main(int argc, char** argv) {
     std::unique_ptr<strata::core::Exl3Pack> exl3_pack;
     if (!o.exl3_dir.empty()) {
         exl3_pack = std::make_unique<strata::core::Exl3Pack>(o.exl3_dir);
-        if (!exl3_pack->build(wt, err, nullptr, 0, multi_gpu ? (int) split_at[0] : (int) g.n_layers)) {
+        if (!exl3_pack->build(wt, err, nullptr, 0, multi_gpu ? (int) split_at[0] : (int) g.n_layers,
+                              exl3_emb_skip_ptr)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1;
         }
         std::fprintf(stderr, "strata generate: EXL3 %s: %zu roles, %.1f MiB EXL3 linears, %.1f MiB staged, in %.1f s\n",
@@ -4846,7 +4940,7 @@ int main(int argc, char** argv) {
     auto load_stage_weights = [&](GpuStage& st, int64_t lb, int64_t le, bool trim) -> bool {
         if (!o.exl3_dir.empty()) {
             st.exl3_pack = std::make_unique<strata::core::Exl3Pack>(o.exl3_dir);
-            if (!st.exl3_pack->build(st.wt, err, nullptr, (int) lb, (int) le)) {
+            if (!st.exl3_pack->build(st.wt, err, nullptr, (int) lb, (int) le, exl3_emb_skip_ptr)) {
                 std::fprintf(stderr, "strata generate: EXL3 CUDA%d: %s\n", st.dev, err.c_str()); return false;
             }
             return true;
@@ -10909,7 +11003,8 @@ int main(int argc, char** argv) {
                     }
                     if (pok) {
                         pf_pipe.pack = std::make_unique<strata::core::Exl3Pack>(o.exl3_dir);
-                        if (!pf_pipe.pack->build(pf_pipe.wt, perr, nullptr, (int) pf_pipe.mid, (int) g.n_layers)) {
+                        if (!pf_pipe.pack->build(pf_pipe.wt, perr, nullptr, (int) pf_pipe.mid, (int) g.n_layers,
+                                                  exl3_emb_skip_ptr)) {
                             pok = false;
                         } else {
                             std::string drop_note;

@@ -1,0 +1,120 @@
+
+
+ ctx_execute language="python" code="import subprocess\nout=subprocess.run(['grep','-rn','extension()','--incl...
+ src/program/generate.cpp:4299:                if (e.path().extension() == ".safetensors") shards.push_back(e.path().string());
+
+
+
+
+ read src/core/native_head.cpp:225-324
+
+
+
+ read src/program/generate.cpp:4268-4322
+
+
+
+ ctx_execute language="python" code="import subprocess\ndef grep(pat,path):\n    out=subprocess.run(['grep','-...
+ 460:    std::string exl3_emb;
+ 2915:        else if (a == "--embd-host") o.exl3_emb = "host";
+ 2916:        else if (a == "--embd-vram") o.exl3_emb = "vram";
+ 3253:    if (o.exl3_emb.empty())
+ 3254:        if (const char* v = strata::core::exl3_env("STRATA_EXL3_EMB")) o.exl3_emb = v;
+ 3255:    if (!o.exl3_emb.empty() && o.exl3_emb != "auto" && o.exl3_emb != "host" && o.exl3_emb != "vram") {
+ 3257:                             "(expected auto, host or vram)\n", o.exl3_emb.c_str());
+ 4277:    const std::set<std::string> exl3_emb_skip{"token_embd.weight"};
+ 4278:    const std::set<std::string>* exl3_emb_skip_ptr = nullptr;
+ 4280:        !o.exl3_emb.empty() && o.exl3_emb != "vram") {
+ ... (20 more lines, ctrl+o to expand)
+
+
+ Analyzing pointer visibility and scope for pf_pipe build across regions and checking header inclusion.
+
+ Validating header inclusion, macro availability, and filesystem comparison for the pf_pipe build.
+
+
+ ctx_execute language="python" code="lines=open('src/program/generate.cpp').readlines()\nseg=''.join(lines[275...
+ else-if in first chain region: 79
+ 2966         // The chain continues here in a second statement: one chain of 120+ `else if` passed MSVC's limit of 128
+ 2968         if (!parsed) {
+
+
+
+ Verifying arithmetic and file scope, checking environment resolution and load condition for byte-identical default behavior.
+
+ Confirming byte-identical runtime behavior across flags and noting deviations plus unverifiable build-time items.
+
+ Self-review complete — all five items check out against the anchors. Reporting via hc as instructed.
+
+
+ $ echo "HC_TERMINAL_ID=${HC_TERMINAL_ID:-}"; command -v hc || true
+
+ HC_TERMINAL_ID=t4m
+ /home/aaltamirano/.local/bin/hc
+
+ Took 0.0s
+
+
+ Summarizing code changes and load_safetensors logic for embedding handling under word count and abstract output constraints.
+
+
+ $ hc send "$HC_TERMINAL_ID" 'TASK A done (no build run, per instructions; self-reviewed against anchors).
+
+ Files changed:
+ - include/strata/core/native_head.hpp:54-73 decl of load_safetensors; device()/row_bytes()/n_vocab()/host_resident() accessors.
+ - src/core/native_head.cpp:5 safetensors include; 228-321 load_safetensors.
+ - include/strata/artifact/exl3_pack.hpp:20,53-56 <set> + build(..., skip=nullptr).
+ - src/artifact/exl3_pack.cpp:662-683 definition, skip honoured in kGlobal staged loop before arena sizing.
+ - src/program/generate.cpp:457-460 Options exl3_emb; 849-852 help; 2915-2916 --embd-host/--embd-vram; 3250-3259 env resolve+validate (msg+return 2); 4271-4316 load site; builds at 4433 (primary),
+ 4914 (stage), 10977 (pf pipe) pass exl3_emb_skip_ptr.
+
+ Items: (1) load_safetensors resolves model.language_model.embed_tokens.weight via SafetensorsFile find/data across shards, validates shape {n_vocab,n_embd}, BF16, nbytes=n_vocab*n_embd*2,
+ n_embd%256==0 (and >0 dims), then the verbatim pinned cudaHostAlloc(Mapped|Portable)+memcpy+cudaHostGetDevicePointer sequence of load() incl. both VRAM fallbacks and messages; type_=30,
+ row_=n_embd*2. (2) Accessors added (host_resident() = host_!=nullptr). (3) skip set {"token_embd.weight"} passed to all three builds since kGlobal stages regardless of layer range. (4) Policy
+ flag>STRATA_EXL3_EMB via exl3_env, auto|host|vram else return 2; unset=vram byte-identical (ptr null); auto=host iff bytes>=MIN_MIB(default 128)<<20; load right after native_pack block,
+ set_native_embed before build; one generate line in the required form, saying in VRAM when not host_resident. (5) Native GGUF pack, --embd-gguf and --keep-canonical untouched; keep-canonical wins
+ (no load, skip=nullptr), and a non-empty --embd-gguf disables the EXL3 branch preserving current ignored-on-EXL3 behaviour.
+
+ Deviations: explicit host load failure returns 1, auto failure prints the reason and falls through to the VRAM canonical table (plan section 4); invalid STRATA_EXL3_EMB_MIN_MIB returns 2
+ (memory-limit precedent); the internal fallback lines from the copied sequence still print in VRAM-fallback cases.
+
+ Unverified without building (coordinator runs it next): compilation itself, HIP mapped alias on the target, real checkpoint header, multi-GPU alias-per-device (not gated; only the primary embeds).'
+
+ {"started":true,"status":"working","turn":0}
+
+ Took 0.2s
+
+
+
+ TASK A done (no build run, per instructions; self-reviewed against anchors).
+
+ Files changed:
+ - include/strata/core/native_head.hpp:54-73 decl of load_safetensors; device()/row_bytes()/n_vocab()/host_resident() accessors.
+ - src/core/native_head.cpp:5 safetensors include; 228-321 load_safetensors.
+ - include/strata/artifact/exl3_pack.hpp:20,53-56 <set> + build(..., skip=nullptr).
+ - src/artifact/exl3_pack.cpp:662-683 definition, skip honoured in kGlobal staged loop before arena sizing.
+ - src/program/generate.cpp:457-460 Options exl3_emb; 849-852 help; 2915-2916 --embd-host/--embd-vram; 3250-3259 env resolve+validate (msg+return 2); 4271-4316 load site; builds at 4433 (primary),
+   4914 (stage), 10977 (pf pipe) pass exl3_emb_skip_ptr.
+
+ Items: (1) load_safetensors resolves model.language_model.embed_tokens.weight via SafetensorsFile find/data across shards, validates shape {n_vocab,n_embd}, BF16, nbytes=n_vocabn_embd2,
+ n_embd%256==0 (and >0 dims), then the verbatim pinned cudaHostAlloc(Mapped|Portable)+memcpy+cudaHostGetDevicePointer sequence of load() incl. both VRAM fallbacks and messages; type_=30,
+ row_=n_embd*2. (2) Accessors added (host_resident() = host_!=nullptr). (3) skip set {"token_embd.weight"} passed to all three builds since kGlobal stages regardless of layer range. (4) Policy
+ flag>STRATA_EXL3_EMB via exl3_env, auto|host|vram else return 2; unset=vram byte-identical (ptr null); auto=host iff bytes>=MIN_MIB(default 128)<<20; load right after native_pack block,
+ set_native_embed before build; one generate line in the required form, saying in VRAM when not host_resident. (5) Native GGUF pack, --embd-gguf and --keep-canonical untouched; keep-canonical wins
+ (no load, skip=nullptr), and a non-empty --embd-gguf disables the EXL3 branch preserving current ignored-on-EXL3 behaviour.
+
+ Deviations: explicit host load failure returns 1, auto failure prints the reason and falls through to the VRAM canonical table (plan section 4); invalid STRATA_EXL3_EMB_MIN_MIB returns 2
+ (memory-limit precedent); the internal fallback lines from the copied sequence still print in VRAM-fallback cases.
+
+ Unverified without building (coordinator runs it next): compilation itself, HIP mapped alias on the target, real checkpoint header, multi-GPU alias-per-device (not gated; only the primary embeds).
+
+
+ Report received — Task A is complete as sent. No build was run (per instructions); the coordinator's build is the next step.
+
+   Prompt Enhancer  anthropic/claude-opus-5-5 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/run/media/system/BigDrive/Strata/Strata-EXL3-embhost (amd-exl3-community)
+↑100k ↓23k R2.6M CH97.9% $0.032 (sub) 9.4%/1.0M (auto)                                                                                                                       (meta) muse-ember-1.1 • max
+bh O▕████████▏ P▕░░░░░░░░▏ X▕█░░░░░░░▏ ⠸ [observer] herdr 0.9.5

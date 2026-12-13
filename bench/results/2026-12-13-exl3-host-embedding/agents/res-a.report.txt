@@ -1,0 +1,120 @@
+ 2. Accessors (header, after bytes()/type() :63-64 in NativeEmbed)
+ const void* device() const { return dev_; }   size_t row_bytes() const { return row_; }   int64_t n_vocab() const { return n_vocab_; }  (type() :64 and bytes() :63 already exist; device_ here is the
+ mapped alias, unlike NativeHead::device() :37 which returns an int device ordinal - name collision in meaning only, different class.)
+
+ 3. Exl3Pack::build skip
+ Header exl3_pack.hpp:50: bool build(WeightTable& wt, std::string& err, void* stream=nullptr, int layer_lo=0, int layer_hi=48); -> append const std::set<std::string>* skip=nullptr (add <set>).
+ Definition exl3_pack.cpp:663 same change. Skip at the staged-add loop :679-680 (for (const RoleSpec& r : kGlobal) if (!r.exl3) add(r,r.hf,r.engine);) -> if (skip && skip->count(r.engine)) continue;
+ This is before arena sizing :698-711, so freed bytes never allocate. token_embd is the non-EXL3 kGlobal role :133
+ {"token_embd.weight","model.language_model.embed_tokens.weight",false,...,Form::BF16,Xf::Swap,true}; the EXL3 kGlobal loop :776 need not change. check_all (layout.cpp:149) only calls per-layer
+ check_one (:145-172, no globals) so no validation change needed - verified.
+ Call sites pass the same skip set (declared near native_embed :4230 so it lives to :10912): :4369 primary, :4849 stages (load_stage_weights lambda), :10912 prefill pipe. YES skip stage/peer builds
+ too: kGlobal is added unconditionally regardless of layer_lo/hi (:679), so every stage/peer build currently uploads its own 1,184 MiB copy; later stages (lb..le) and the pf pipe (mid..48, upper half
+ :10912) never embed (embed is layer 0 on the primary: layer.cpp:1259 embed_row native branch, prefill.cpp:1612). Caveat: the mapped alias belongs to the device current at load time; plan marks
+ multi-GPU out of first cut - recommend not enabling host mode when multi_gpu until per-device alias is checked.
+ --keep-canonical: recommend it wins - if o.keep_canonical, do not load host table and pass skip=nullptr (today behaviour). (Plan wording "keeps both" would load + not skip; embed_row would still
+ prefer host, so canonical would only serve later DFlash2. Coordinator pick; recommendation is flag-overrides-env.)
+
+ 4. generate.cpp wiring
+ Options field after embd_gguf :456: std::string exl3_emb; (empty=vram for steps 1-3). CLI near --embd-gguf parse :2906: --embd-host sets "host", --embd-vram sets "vram" (help line near :843). Env
+ resolve post-parse (mirror flag-wins-over-env precedent, memory-limit help :886): const char* ee=strata::core::exl3_env("STRATA_EXL3_EMB") (exl3_flags.hpp:20-28; exl3_flag bool helper is unsuitable
+ for a 3-value enum); if (o.exl3_emb.empty() && ee) o.exl3_emb=ee; validate auto|host|vram else fprintf+return 2 in host-core style (:2930-2935).
+ Load site: native_embed object declared :4230; insert EXL3 branch right after the native_pack block closes (:4251), BEFORE the :4369 build and before skip-set block :4254. Conditions:
+ !o.exl3_dir.empty() && !native_pack && o.embd_gguf.empty() && !o.keep_canonical && resolved!=vram. Resolve auto there (g known: exl3 geometry :4076-4077): host if (uint64_t)g.n_vocab*g.n_embd*2 >=
+ (STRATA_EXL3_EMB_MIN_MIB default 128)<<20 else vram. Enumerate shards via std::filesystem::directory_iterator(o.exl3_dir) filtering extension ".safetensors" (filesystem included :150; load loop
+ stops at the shard holding the tensor). On success: strata::core::set_native_embed(&native_embed); (mirror :4244) BEFORE :4369 so embed_row/prefill/verify consumers (layer.cpp:1259,
+ prefill.cpp:1612,2453, verify.cpp:1030) see it. On failure under host: fprintf "strata generate: %s\n",err; return 1 (mirror :4240-4243). Single stderr line (neighbour :4245-4249 native-pack line
+ style): strata generate: EXL3 token embedding %.0f MiB in pinned host RAM (freed for the expert cache); STRATA_EXL3_EMB=vram keeps it in VRAM  with (double)native_embed.bytes()/1048576.0.
+ Ordering vs sizing: both auto-sizers read free VRAM after the build - kv_auto cudaMemGetInfo :5737 and expert-cache-auto free_b :6620/6666 - so no sizing code changes; skipping at :4369 (and any
+ in-load VRAM fallback allocation) is automatically accounted.
+
+ 5. Must NOT change
+ Unset STRATA_EXL3_EMB and no flags: o.exl3_emb empty -> resolved vram -> no load, skip=nullptr at all three builds, no stderr line. Native GGUF pack path: native_pack block :4230-4251, skip set
+ :4254-4270 (incl. token_embd insert :4269), wt.load else-branch - untouched; EXL3 branch is an else-if on disjoint condition (!exl3_dir.empty()). --embd-gguf: parse :2906, native load :4239,
+ forwarding :11473 untouched; a non-empty embd_gguf also disables the new EXL3 branch above, preserving todays ignored-on-EXL3 behaviour.
+
+ Verified by reading: every anchor above. Could NOT verify (no build/run per instructions): actual checkpoint shard names/count and tensor shape/dtype in the real safetensors header; HIP mapped-alias
+ behaviour on the target machine; multi-GPU alias-per-device semantics. Shape-order correction (item 1) rests on stage_role Swap code, strong but unconfirmed against the checkpoint header itself.'
+
+ {"started":true,"status":"working","turn":17}
+
+ Took 0.2s
+
+
+ TASK A BRIEF (steps 1–3, research only, read-only; all anchors verified by reading code unless stated)
+
+ 1. NativeEmbed::load_safetensors
+ Header (include/strata/core/native_head.hpp:58, after load):
+ bool load_safetensors(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, std::string& err);
+ Definition in src/core/native_head.cpp after load() ends :225, before gather_dev :227 (same section banner :129). Add #include "strata/artifact/safetensors.hpp" (platform/memory.hpp already included
+ :7).
+
+ Resolution: for path in shards { SafetensorsFile sf(path); if (const StTensor* t = sf.find("model.language_model.embed_tokens.weight")) { ...copy from sf.data(*t) BEFORE sf goes out of scope...;
+ break; } } — SafetensorsFile::find/data at safetensors.hpp:274,279. Mirrors Exl3Pack::Impl::raw_data (exl3_pack.cpp:222-232, weight_map → shard → find → data) without needing the index in
+ native_head.
+
+ Correction to plan shape order: safetensors/HF shape is [n_vocab, n_embd], not GGUF [n_embd, n_vocab]. Proof: kGlobal token_embd has Xf::Swap (exl3_pack.cpp:133) and stage_role Swap (:308-312): "HF
+ [a,b] is already [ne1=a][ne0=b] with b contiguous… Swap the shape, keep the data. ne0=sh[1]; ne1=sh[0]". So validate shape.size()==2 && shape[0]==n_vocab && shape[1]==n_embd && t->dtype=="BF16" &&
+ n_embd>0 && n_vocab>0 && n_embd%256==0; bytes_=(uint64_t)n_vocab*n_embd*2; also t->nbytes()==bytes_ (safetensors.hpp:40). Raw memcpy is byte-identical to stage_role's BF16 path (data order unchanged
+ by Swap; BF16→F32→BF16 exact — :339-341). row_=n_embd*2; type_=30 (BF16 ggml id, iq_kernels.hpp:17 "BF16 (30)").
+
+ Copy sequence — replicate load() :167-221 verbatim with source = sf.data(*t): advise_willneed(src,bytes_) (:167); cudaHostAlloc(&host_, bytes_, cudaHostAllocMapped|cudaHostAllocPortable) (:168); on
+ failure cudaMalloc+cudaMemcpy HostToDevice fallback, err "native embedding: cannot pin <MiB> MiB: <host_err>, nor place it in VRAM" (:183-184) + stderr "strata: native embedding: cannot pin %llu
+ MiB, kept in VRAM instead"; on success std::memcpy(host_,src,bytes_) (:193) then cudaHostGetDevicePointer(&d,host_,0) (:195 HIP / :210 non-HIP), HIP no-alias fallback err "native embedding: no
+ device alias for the mapped table, and no VRAM to copy it into" + stderr (:200-208), non-HIP err "native embedding: no device alias for the mapped table" (:212). Wrap in try/catch like :226-229.
+ Destructor (:137-140) already handles both — unchanged.
+
+ Gap: fallback prints its own line, so callers can't tell pinned vs VRAM-fallback from the accessors below; accept that line or add a host_resident() accessor (not in plan item 2).
+
+ 2. Accessors (header, after bytes()/type() :63-64):
+ const void* device() const { return dev_; } · size_t row_bytes() const { return row_; } · int64_t n_vocab() const { return n_vocab_; } (type()/bytes() exist; note NativeEmbed::device() returns the
+ mapped alias pointer, whereas NativeHead::device() :37 returns an int ordinal — different class.)
+
+ 3. Exl3Pack::build skip
+ Header exl3_pack.hpp:50 → append const std::set<std::string>* skip=nullptr (add <set>); definition exl3_pack.cpp:663 same. Skip at staged-add loop :679-680 (for (const RoleSpec& r : kGlobal) if
+ (!r.exl3) add(...)) → if (skip && skip->count(r.engine)) continue; — before arena sizing :698-711, so freed bytes never allocate. token_embd is the non-EXL3 kGlobal role :133; EXL3 kGlobal loop :776
+ unchanged. check_all (layout.cpp:149) only calls per-layer check_one (:145-172, no globals) — no validation change needed (verified).
+
+ Call sites pass the same skip set (declared near native_embed :4230 so it lives to :10912): :4369 primary, :4849 stages, :10912 prefill pipe. Yes, skip stage/peer builds too: kGlobal is added
+ unconditionally regardless of layer_lo/hi (:679), so every stage/peer build uploads its own 1,184 MiB copy; later stages and the pf pipe (mid..48) never embed (embed is layer 0 on primary:
+ layer.cpp:1259, prefill.cpp:1612). Caveat: mapped alias belongs to the device current at load; plan marks multi-GPU out of first cut — recommend not enabling host mode when multi_gpu until
+ per-device alias is checked.
+
+ --keep-canonical: recommend it wins — if set, don't load host table, pass skip=nullptr (today's behaviour). (Plan's "keeps both" = load + no skip; embed_row still prefers host, canonical would only
+ serve later DFlash2 — coordinator's call.)
+
+ 4. generate.cpp wiring
+ Options field after embd_gguf :456: std::string exl3_emb; (empty = vram for steps 1–3). CLI near --embd-gguf parse :2906: --embd-host → "host", --embd-vram → "vram" (help near :843). Env resolve
+ post-parse (flag-wins-over-env precedent :886): exl3_env("STRATA_EXL3_EMB") (exl3_flags.hpp:20-28; exl3_flag bool helper is unsuitable for a 3-value enum); validate auto|host|vram else
+ fprintf+return 2 in host-core style (:2930-2935).
+
+ Load site: native_embed declared :4230; insert EXL3 branch right after the native_pack block closes (:4251), before the :4369 build and skip-set block :4254. Conditions: !o.exl3_dir.empty() &&
+ !native_pack && o.embd_gguf.empty() && !o.keep_canonical && resolved!=vram. Resolve auto there (g known, :4076-4077): host iff (uint64_t)g.n_vocab*g.n_embd*2 >= (STRATA_EXL3_EMB_MIN_MIB, default
+ 128)<<20. Enumerate shards via std::filesystem::directory_iterator(o.exl3_dir) filtering .safetensors (included :150). On success set_native_embed(&native_embed); (mirror :4244) before :4369, so
+ embed_row/prefill/verify consumers (layer.cpp:1259, prefill.cpp:1612,2453, verify.cpp:1030) see it. On failure under host: fprintf "strata generate: %s\n"; return 1 (mirror :4240-4243). Single
+ stderr line (style of :4245-4249):
+ strata generate: EXL3 token embedding %.0f MiB in pinned host RAM (freed for the expert cache); STRATA_EXL3_EMB=vram keeps it in VRAM
+
+ Ordering vs sizing: both auto-sizers read free VRAM after the build — kv_auto cudaMemGetInfo :5737, expert-cache-auto free_b :6620/6666 — so no sizing changes; skipping at :4369 (and any in-load
+ VRAM fallback) is automatically accounted.
+
+ 5. Must NOT change
+ Unset env + no flags: exl3_emb empty → vram → no load, skip=nullptr at all three builds, no stderr line. Native GGUF pack path (:4230-4251, skip set :4254-4270 incl. token_embd insert :4269, wt.load
+ else-branch) untouched; EXL3 branch is disjoint (!exl3_dir.empty()). --embd-gguf: parse :2906, native load :4239, forwarding :11473 untouched; non-empty embd_gguf also disables the new branch,
+ preserving today's ignored-on-EXL3 behaviour.
+
+ Verified by reading: every anchor above. Could not verify (no build/run per instructions): actual checkpoint shard names/count and tensor shape/dtype in the real safetensors header; HIP mapped-alias
+ behaviour on target hardware; multi-GPU alias-per-device semantics. The shape-order correction rests on stage_role Swap code — strong, but unconfirmed against the checkpoint header itself.
+
+ Reported via hc send t4c.
+
+ Observational memory: 2 repeated notices this run — observer skipping inferzero/qwen3.6-35b-a3b-mtp (cooldown — details in cooldown log) (×60); observer skipped — all candidates failed
+ (sessionFallback disabled, won't use main model) (×30)
+
+   Prompt Enhancer  anthropic/claude-opus-5-5 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/run/media/system/BigDrive/Strata/Strata-EXL3-embhost (amd-exl3-community)
+↑100k ↓17k R2.3M CH96.7% $0.027 (sub) 9.4%/1.0M (auto)                                                                                                                       (meta) muse-ember-1.1 • max
+bh O▕████████▏ P▕░░░░░░░░▏ X▕█░░░░░░░▏ ⠦ [observer] herdr 0.9.5

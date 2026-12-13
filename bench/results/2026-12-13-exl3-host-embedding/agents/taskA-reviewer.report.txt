@@ -1,0 +1,120 @@
+
+ Implementer left multi-GPU alias unverified — checking whether the prefill pipe embeds on a second device.
+
+
+ ctx_execute language="shell" code="python3 - <<'PY'\nfor f,a,b in [(\"src/prefill/prefill.cpp\",1600,1640),(\...
+ ---src/prefill/prefill.cpp:1600---
+ 1600:     const float* w_ne = mtp.tensor_f32("pre_fc_norm_embedding.weight");
+ 1601:     const void* w_fe = mtp.tensor_q8("fc_embedding.weight");
+ 1602:     const float* w_nh = mtp.tensor_f32("pre_fc_norm_hidden.weight");
+ 1603:     const void* w_fh = mtp.tensor_q8("fc_hidden.weight");
+ 1604:     const float* w_hn = mtp.tensor_f32("attn_hyper_connection.hc_norm.weight");
+ 1605:     const uint16_t* w_dn = mtp.tensor_bf16("attn_hyper_connection.input_mix_weight_down.weight");
+ 1606:     const uint16_t* w_up = mtp.tensor_bf16("attn_hyper_connection.input_mix_weight_up.weight");
+ 1607:     const void* w_k = mtp.tensor_q8("self_attn.k_proj.weight");
+ 1608:     const void* w_v = mtp.tensor_q8("self_attn.v_proj.weight");
+ ... (107 more lines, ctrl+o to expand)
+
+
+
+ bg_task_status id="bgs_ac4bc3955162470b7dbc"
+ bgs_ac4bc3955162470b7dbc process: succeeded (terminal)
+ operation: op_d2f38ef1-b8fc-4a0d-a7a3-961397fb8bd3; terminal revision: 1 (succeeded)
+ sandbox: unconfined; source: no-publisher; later changes do not affect this task.
+ exit=0
+ started: 2026-12-13T07:42:04.642Z; ended: 2026-12-13T07:42:04.811Z
+ reason: process exited with code 0
+ wait: none pending for this owner
+ Read the terminal evidence with bg_task_log before acknowledging a wait.
+
+
+
+ bg_task_log id="bgs_ac4bc3955162470b7dbc" lines=30
+ bgs_ac4bc3955162470b7dbc succeeded
+ stdout:
+ ninja: Entering directory `/run/media/system/BigDrive/Strata/Strata-EXL3-embhost/build-hip'
+ [0/2] Re-checking globbed directories...
+ ninja: no work to do.
+ BUILD_EXIT=0
+ events:
+ 2026-12-13T07:42:04.644Z claimed runner_pid=3195941 runner_version=2 kind=process cwd=/run/media/system/BigDrive/Strata/Strata-EXL3-embhost
+ (node:3195941) ExperimentalWarning: SQLite is an experimental feature and might change at any time
+ (Use `node --trace-warnings ...` to show where the warning was created)
+ 2026-12-13T07:42:04.811Z spawn pid=3195951 pgid=3195951 cwd=/run/media/system/BigDrive/Strata/Strata-EXL3-embhost argv=["/bin/bash","-lc","/tmp/embhost-build.sh strata 2>&1 | tail -n 60; echo BUILD_
+ 2026-12-13T07:42:04.811Z terminal status=succeeded attested_by=runner reason=process exited with code 0 exit=0 signal=null timed_out=false group_cleanup=none
+
+
+
+ $ ls -l --time-style=full-iso build-hip/strata src/core/native_head.cpp src/program/generate.cpp include/strata/core/native_head.hpp 2>&1; ninja -C build-hip -t targets all 2>/dev/null | grep -m2
+ strata || true
+
+ -rwxr-xr-x. 1 aaltamirano aaltamirano 35838016 2026-12-12 23:40:49.726544380 -0800 build-hip/strata
+ -rw-r--r--. 1 aaltamirano aaltamirano     3915 2026-12-12 23:34:31.655587372 -0800 include/strata/core/native_head.hpp
+ -rw-r--r--. 1 aaltamirano aaltamirano    16501 2026-12-12 23:34:41.308713938 -0800 src/core/native_head.cpp
+ -rw-r--r--. 1 aaltamirano aaltamirano  1222303 2026-12-12 23:34:55.466899569 -0800 src/program/generate.cpp
+
+ Took 0.0s
+
+
+ Verifying option flag guards and branch coverage for STRATA_EXL3_EMB across parse, validate, and load paths.
+
+ Confirming load function ordering and lifetime safety for tensor data copy and type constant.
+
+ Verifying destructor ownership paths and lifetime ordering while noting a leak-until-dtor edge case and missing per-device alias documentation.
+
+ Reviewing multi-device aliasing risks, arithmetic consistency, and edge-case guards while marking item7 partial and item1 pass with a nit.
+
+
+ $ cat > /tmp/t4q-report.txt <<'EOF'
+ TASK A REVIEW (read-only; diffed vs Strata-EXL3-clean; HIP build: build-hip/strata rebuilt 23:40 after sources, /tmp/embhost-build.sh strata = no work, exit 0)
+
+ 1 PASS Default: exl3_emb empty (generate.cpp:460), env only fills empty (3253-54), guard 4279-80 requires non-empty !=vram, so unset/=vram/--embd-vram: no load, exl3_emb_skip_ptr=nullptr (4278) at
+ builds 4433,4914,10977; exl3_pack.cpp:683 short-circuits. No stderr. Nit D4.
+ 2 PASS* Sequence native_head.cpp:253-301 copies load():168-216 (advise, HostAlloc Mapped|Portable, memcpy, GetDevicePointer, both VRAM fallbacks+messages). Dtor 138-141: HIP no-alias frees
+ host_+nulls it (291-92) then frees dev_; mapped success frees host only. No double-free. Leak D1.
+ 3 PASS native_head.cpp:235,245-46: positive, n_embd%256==0, shape=={n_vocab,n_embd} (vs GGUF native_head.cpp:153), BF16, nbytes==want (240), all before alloc 254. Absent every shard: loop 244
+ continues, err 308; host=>exit1, auto=>VRAM (generate:4302-04).
+ 4 PASS Skip only via {"token_embd.weight"} generate:4277, checked only kGlobal staged loop exl3_pack.cpp:682-83 (role at :133); kGlobal EXL3 loops 760-81, layer/PLE loops untouched. All 3 builds
+ pass it. --keep-canonical (4279) and non-empty --embd-gguf (4279) disable; ptr set only on success (4307).
+ 5 PASS set_native_embed generate:4306 < primary build 4433, < stage/pf builds 4914/10977. native_embed main-scope 4250, declared before wt 4429/stages 4909/pf_pipe, so outlives all; consumers branch
+ on it (layer.cpp:1259, prefill.cpp:2453).
+ 6 PASS Flag beats env 2915-16+3253; auto|host|vram else msg+return2 3255-59; auto threshold 4283-93 default 128MiB, STRATA_EXL3_EMB_MIN_MIB strict from_chars, range-checked, exit2; line 4308-11
+ states pinned-host vs VRAM via host_resident(). Extra fallback line: D4.
+ 7 PARTIAL No second copy (skip at 4914/10977). FAIL on statement: nothing in new code says mapped alias is per-device (native_head.hpp:68, generate:4275-76 silent); multi-GPU ungated. D2.
+ 8 PASS House style: why+measured numbers cited (native_head.cpp:228-32, generate:4271-76), opt-in documented Options/help 457-60/849-52.
+
+ DEFECTS (severity order):
+ D1 Med: alias-fail returns (native_head.cpp:288-89 HIP VRAM-fail, 296-99 non-HIP) leave host_ allocated; auto continues generate:4304 holding ~1.2GiB pinned idle + VRAM table (host_resident() then
+ lies true). Inherited from load(), whose caller exits (generate:4262); EXL3 auto does not.
+ D2 Med-low: per-device alias unstated/unverified/ungated (above).
+ D3 Low: shard scan generate:4298-99 vs index.json weight_map (exl3_pack.cpp:180-82): stray/malformed *.safetensors in dir aborts load though tensor is in a good shard.
+ D4 Low: unconditional std::set node generate:4277 on default path (trivial alloc); VRAM-fallback prints second line native_head.cpp:270/293.
+ D5 Low: bogus STRATA_EXL3_EMB exits 2 even on GGUF runs (3255 unconditional).
+
+ UNVERIFIED (no model/GPU run): HIP mapped alias on target, real checkpoint header/shape, pinning, row parity, multi-GPU embedding device, DFlash2 bind (other tasks).
+ EOF
+ wc -w /tmp/t4q-report.txt
+
+ 372 /tmp/t4q-report.txt
+
+ Took 0.0s
+
+
+
+ $ hc send t4c "$(cat /tmp/t4q-report.txt)"
+
+ {"started":true,"status":"done","turn":21}
+
+ Took 0.2s
+
+
+ Review sent to coordinator (t4c) via hc send: items 1–6, 8 PASS (2/6 with nits), item 7 PARTIAL/FAIL on the unstated per-device alias; 5 defects reported (worst: orphaned pinned allocation on
+ auto-fallback alias failure, src/core/native_head.cpp:288-299 + src/program/generate.cpp:4304), plus unverified list. HIP build confirmed compiling (/tmp/embhost-build.sh strata exit 0).
+
+   Prompt Enhancer  anthropic/claude-opus-5-5 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/run/media/system/BigDrive/Strata/Strata-EXL3-embhost (amd-exl3-community)
+↑63k ↓15k R1.9M CH99.8% $0.021 (sub) 8.6%/1.0M (auto)                                                                                                                        (meta) muse-ember-1.1 • max
+bh O▕████████▏ P▕░░░░░░░░▏ X▕█░░░░░░░▏ ⠏ [observer] herdr 0.9.5

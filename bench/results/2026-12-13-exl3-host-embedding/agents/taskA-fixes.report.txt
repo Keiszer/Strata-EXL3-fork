@@ -1,0 +1,120 @@
+   4290                     return 2;
+   4291                 }
+   4292             }
+   4293             want_host = (uint64_t) g.n_vocab * (uint64_t) g.n_embd * 2 >= (uint64_t) min_mib << 20;
+ + 4298             if (want_host && (multi_gpu || o.peer_device >= 1)) {
+ + 4299                 want_host = false;
+ + 4300                 std::fprintf(stderr, "strata generate: EXL3 token embedding stays in VRAM under auto on a "
+ + 4301                                      "multi-GPU launch (the mapped alias is per-device and unchecked there); "
+ + 4302                                      "STRATA_EXL3_EMB=host forces pinned host RAM\n");
+ + 4303             }
+   4294         }
+   4295         if (want_host) {
+   4296             std::vector<std::string> shards;
+ - 4297             std::error_code ec;
+ - 4298             for (const auto& e : std::filesystem::directory_iterator(o.exl3_dir, ec))
+ - 4299                 if (e.path().extension() == ".safetensors") shards.push_back(e.path().string());
+ - 4300             std::sort(shards.begin(), shards.end());
+ + 4307             // The checkpoint's own index names the shard holding the tensor (the Exl3Pack pattern); a
+ + 4308             // directory scan by extension would also pick up a stray *.safetensors beside the checkpoint.
+ + 4309             // No usable index (single-file checkpoint) falls back to that scan.
+ + 4310             {
+ + 4311                 std::ifstream in(o.exl3_dir + "/model.safetensors.index.json", std::ios::binary);
+ + 4312                 if (in) {
+ + 4313                     std::ostringstream ss; ss << in.rdbuf();
+ + 4314                     try {
+ + 4315                         const auto wm = strata::exl3_detail::parse_weight_map(ss.str());
+ + 4316                         if (const auto it = wm.find("model.language_model.embed_tokens.weight");
+ + 4317                             it != wm.end())
+ + 4318                             shards.push_back(o.exl3_dir + "/" + it->second);
+ + 4319                     } catch (const std::exception&) {
+ + 4320                         shards.clear();
+ + 4321                     }
+ + 4322                 }
+ + 4323             }
+ + 4324             if (shards.empty()) {
+ + 4325                 std::error_code ec;
+ + 4326                 for (const auto& e : std::filesystem::directory_iterator(o.exl3_dir, ec))
+ + 4327                     if (e.path().extension() == ".safetensors") shards.push_back(e.path().string());
+ + 4328                 std::sort(shards.begin(), shards.end());
+ + 4329             }
+   4301             if (!native_embed.load_safetensors(shards, g.n_embd, g.n_vocab, err)) {
+   4302                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+   4303                 if (o.exl3_emb == "host") return 1;   // host is explicit: no table, no run
+   4304                 err.clear();   // auto falls through to today's VRAM table (no skip, no native embed)
+        ...
+
+
+
+ ctx_execute language="python" code="import subprocess\ndef g(pat,path):\n    out=subprocess.run(['grep','-n',...
+ 204:                    err = "native embedding: no device alias for the mapped table, and no VRAM to copy it into";
+ 209:                std::fprintf(stderr, "strata: native embedding: no device alias for the mapped table, kept in VRAM\n");
+ 213:                err = "native embedding: no device alias for the mapped table";
+ 296:                        err = "native embedding: no device alias for the mapped table, and no VRAM to copy it into";
+ 303:                    std::fprintf(stderr, "strata: native embedding: no device alias for the mapped table, kept in VRAM\n");
+ 308:                    err = "native embedding: no device alias for the mapped table";
+
+ 298:                        cudaFreeHost(host_); host_ = nullptr; dev_ = nullptr; bytes_ = 0;
+ 310:                    cudaFreeHost(host_); host_ = nullptr; dev_ = nullptr; bytes_ = 0;
+
+ ... (15 more lines, ctrl+o to expand)
+
+
+
+ read src/program/generate.cpp:4271-4345
+
+
+
+ read src/core/native_head.cpp:238-267
+
+
+ All four fixes in place. Running the build through the flock script in the background.
+
+
+ $ ls -l /tmp/embhost-build.sh && head -n 30 /tmp/embhost-build.sh
+
+ ... (8 earlier lines, ctrl+o to expand)
+ export PATH="$V/bin:$PATH"
+ export HIP_PLATFORM=amd
+ targets=("$@")
+ (( ${#targets[@]} )) || targets=(strata)
+ exec flock "$root/.build.lock" ninja -C "$root/build-hip" -j6 "${targets[@]}"
+
+ Took 0.0s
+
+
+
+ bg_task_spawn name="embhost build strata (D1-D5 fixes)" command="/tmp/embhost-build.sh strata" cwd="/run/media/...
+ Started durable background process bgs_0064978983d6cb40164d (operation op_3bf79f53-5a93-473f-ae76-521b73b92d61).
+ Owner: parent-session 01a26e52-0c82-71a9-8389-84710aa2e2ed. branch 18287e36
+ Status: running; supervisor started, runner claimed.
+ Inspect with bg_task_status bgs_0064978983d6cb40164d; read output with bg_task_log bgs_0064978983d6cb40164d; stop with bg_task_stop bgs_0064978983d6cb40164d.
+ Never poll in the foreground. Register wait_for_operations when no independent work remains.
+
+
+
+ wait_for_operations task_ids=["bgs_0064978983d6cb40164d"] continuation_note="Build terminal: inspect bg_task_status/l...
+ wait_3bc07038-d8f7-4dc4-882b-688e51340e16 generation 1: waiting (waiting)
+ owner: parent-session
+ - bgs_0064978983d6cb40164d: revision 0 unsettled
+ The parent stays responsive; this registration never blocks the model.
+
+
+ Build running in background (bgs_0064978983d6cb40164d, via /tmp/embhost-build.sh strata); durable wait registered. I will inspect the terminal result and report the four fixes + build outcome via hc
+ when it settles.
+
+ Observational memory: 3 repeated notices this run — observer skipping inferzero/qwen3.6-35b-a3b-mtp (cooldown — details in cooldown log) (×24); observer skipped — all candidates failed
+ (sessionFallback disabled, won't use main model) (×13); observer skipping inferzero/qwen3.6-35b-a3b-mtp (cooldown — details in cooldown log) (×2)
+
+   Prompt Enhancer  anthropic/claude-opus-5-5 
+
+background tasks
+  ●  embhost build strata (D1-D5 fixes)                                                                                                                                                      1 wait   4s
+
+← work navigator                                                                                                                                                                         ≡ [Flat] / Tree
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/run/media/system/BigDrive/Strata/Strata-EXL3-embhost (amd-exl3-community)
+↑118k ↓30k R3.9M CH99.7% $0.043 (sub) 11.0%/1.0M (auto)                                                                                                                      (meta) muse-ember-1.1 • max
+bh O▕████████▏ P▕░░░░░░░░▏ X▕█░░░░░░░▏ herdr 0.9.5

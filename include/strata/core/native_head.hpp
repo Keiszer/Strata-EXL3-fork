@@ -56,12 +56,22 @@ public:
     NativeEmbed(const NativeEmbed&) = delete;
     NativeEmbed& operator=(const NativeEmbed&) = delete;
     bool load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, std::string& err);
+    /// The EXL3 checkpoint's BF16 `model.language_model.embed_tokens.weight` (`[n_vocab, n_embd]` in
+    /// safetensors) from whichever shard holds it, pinned exactly as `load` pins its table.
+    bool load_safetensors(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, std::string& err);
     /// Rows for device token ids.
     void gather_dev(const int32_t* tokens, int64_t n_tok, float* out, void* stream) const;
     /// One row for a host token id.
     void gather_one(int64_t token, float* out, void* stream) const;
     uint64_t bytes() const { return bytes_; }
     int type() const { return type_; }
+    /// The device alias of the mapped table (or its VRAM copy, when pinning fell back).
+    const void* device() const { return dev_; }
+    /// Bytes of one vocabulary row.
+    size_t row_bytes() const { return row_; }
+    int64_t n_vocab() const { return n_vocab_; }
+    /// True when the table is in pinned host RAM; false for the VRAM fallback (and before `load`).
+    bool host_resident() const { return host_ != nullptr; }
 
 private:
     void* host_ = nullptr;
