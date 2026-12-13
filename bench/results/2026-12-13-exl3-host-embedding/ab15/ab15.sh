@@ -2,9 +2,11 @@
 # 15-prompt A/B for STRATA_EXL3_EMB (token embedding in VRAM vs pinned host RAM),
 # driven through the CLI runner, not the serve path. See README.md in this directory.
 #
-#   ./ab15.sh           15 prompts x 2 arms, fresh process per run, one flock
-#   ./ab15.sh --dry-run print the 30 commands and every parse pattern; launch nothing,
-#                       take no lock, write nothing
+#   ./ab15.sh           15 prompts x 2 arms x REPS (default --reps 1), fresh
+#                       process per run, one flock
+#   ./ab15.sh --reps 3  same with 3 reps: 90 runs (order balancing below)
+#   ./ab15.sh --dry-run [--reps N]  print the commands and every parse
+#                       pattern; launch nothing, take no lock, write nothing
 #
 # Invoke WITHOUT an outer flock: this script holds ~/strata-bench.lock itself for the
 # whole run (CONTINUE.md: scripts with their own flock are invoked without an outer lock).
@@ -18,8 +20,12 @@
 #
 # Arms differ only in STRATA_EXL3_EMB (vram|host). Both arms also get
 # STRATA_DECODE_TIMING=1 and STRATA_EXL3_PROF=1: instrumentation, not treatment.
-# ABBA is interleaved WITHIN each prompt (prompt 1: vram,host; prompt 2: host,vram;
-# alternating), one run per prompt per arm, 30 runs total.
+# ABBA is interleaved WITHIN each prompt and balanced across reps: in rep r
+# a prompt runs vram,host when (r + prompt index) is even and host,vram when
+# it is odd (prompt index 1-based). At --reps 1 that is prompt 1: vram,host;
+# prompt 2: host,vram (30 runs). At --reps 3 an odd prompt runs vram,host /
+# host,vram / vram,host and an even prompt the mirror image, so neither arm
+# is always first within a prompt (90 runs). See README.md for why.
 #
 # Per run, in a fresh process:
 #   STRATA_EXL3_EMB=<arm> STRATA_DECODE_TIMING=1 STRATA_EXL3_PROF=1 \
@@ -68,21 +74,31 @@ SPEC=6
 DOMAINS=(prose math science creative code)
 
 DRY_RUN=0
-case "${1:-}" in
-    "") ;;
-    --dry-run) DRY_RUN=1 ;;
-    *) echo "usage: $0 [--dry-run]" >&2; exit 2 ;;
-esac
+REPS=1
+while (( $# )); do
+    case "$1" in
+        --dry-run) DRY_RUN=1; shift ;;
+        --reps)
+            [[ $# -ge 2 ]] || { echo "usage: $0 [--dry-run] [--reps N]" >&2; exit 2; }
+            REPS="$2"; shift 2 ;;
+        --reps=*) REPS="${1#--reps=}"; shift ;;
+        *) echo "usage: $0 [--dry-run] [--reps N]" >&2; exit 2 ;;
+    esac
+done
+[[ "$REPS" =~ ^[0-9]+$ ]] && (( REPS >= 1 )) || { echo "[ab15] --reps needs a positive integer (got '$REPS')" >&2; exit 2; }
 
-# Prompt list: <domain><n> for n=1..3 per domain, 15 total. Arm order within a
-# prompt alternates ABBA-style: odd prompts run vram,host; even prompts host,vram.
+# Prompt list: <domain><n> for n=1..3 per domain, 15 total. Arm order inside
+# a (prompt, rep) pair: vram first iff (rep + prompt index) is even, where
+# both are 1-based. Odd prompts at reps 1,2,3: vram,host / host,vram /
+# vram,host; even prompts mirror that. At --reps 1 this is exactly the
+# original ABBA-within-prompt alternation.
 PROMPTS=()
 for d in "${DOMAINS[@]}"; do
     for n in 1 2 3; do PROMPTS+=("$d$n"); done
 done
 
-arms_for_prompt() {  # $1 = 1-based prompt index; prints "vram host" or "host vram"
-    if (( $1 % 2 == 1 )); then echo "vram host"; else echo "host vram"; fi
+arms_for_prompt() {  # $1 = 1-based prompt index, $2 = rep; prints "vram host" or "host vram"
+    if (( ($1 + $2) % 2 == 0 )); then echo "vram host"; else echo "host vram"; fi
 }
 
 domain_of() {  # $1 = prompt name, e.g. prose1 -> prose
@@ -92,7 +108,7 @@ domain_of() {  # $1 = prompt name, e.g. prose1 -> prose
 }
 
 ids_file_for() { echo "$INPUTS_DIR/$1.ids"; }
-log_file_for() { echo "$AB15_DIR/$1-$2.log"; }  # $1 prompt, $2 arm
+log_file_for() { echo "$AB15_DIR/$1-$2-r$3.log"; }  # $1 prompt, $2 arm, $3 rep
 
 preflight() {
     local missing=0 p
@@ -159,14 +175,17 @@ if (( DRY_RUN )); then
     preflight || exit 2
     echo "[ab15] --dry-run: launcher=$LAUNCHER"
     echo "[ab15] --dry-run: nothing launched, no lock taken, nothing written"
+    echo "[ab15] --dry-run: reps=$REPS (15 prompts x 2 arms x $REPS reps = $((15 * 2 * REPS)) commands; arm order per (rep + prompt index) parity)"
     echo
     run=0
     for i in "${!PROMPTS[@]}"; do
         p="${PROMPTS[$i]}"
-        for arm in $(arms_for_prompt $((i + 1))); do
-            run=$((run + 1))
-            echo "--- run $run prompt=$p domain=$(domain_of "$p") arm=$arm ---"
-            echo "  STRATA_EXL3_EMB=$arm STRATA_DECODE_TIMING=1 STRATA_EXL3_PROF=1 TOKENS=\"\$(cat $(ids_file_for "$p"))\" MAX_NEW=$MAX_NEW SPEC=$SPEC bash $LAUNCHER >$(log_file_for "$p" "$arm") 2>&1"
+        for rep in $(seq 1 "$REPS"); do
+            for arm in $(arms_for_prompt $((i + 1)) "$rep"); do
+                run=$((run + 1))
+                echo "--- run $run prompt=$p domain=$(domain_of "$p") rep=$rep arm=$arm ---"
+                echo "  STRATA_EXL3_EMB=$arm STRATA_DECODE_TIMING=1 STRATA_EXL3_PROF=1 TOKENS=\"\$(cat $(ids_file_for "$p"))\" MAX_NEW=$MAX_NEW SPEC=$SPEC bash $LAUNCHER >$(log_file_for "$p" "$arm" "$rep") 2>&1"
+            done
         done
     done
     echo "[ab15] --dry-run: $run commands"
@@ -194,20 +213,27 @@ flock 9
 
 archive_prev "$CSV"
 archive_prev "$SUMMARY"
+# Archive existing outputs ONCE here, before any rep runs (not per rep).
+# Both the pre-reps log naming (<prompt>-<arm>.log) and the per-rep naming
+# (<prompt>-<arm>-r<rep>.log for reps 1..REPS) are moved aside.
 for p in "${PROMPTS[@]}"; do
-    for arm in vram host; do archive_prev "$(log_file_for "$p" "$arm")"; done
+    for arm in vram host; do
+        archive_prev "$AB15_DIR/$p-$arm.log"
+        for rep in $(seq 1 "$REPS"); do archive_prev "$(log_file_for "$p" "$arm" "$rep")"; done
+    done
 done
 
-HEADER='run,prompt,domain,arm,spec,decode_tok_s,prompt_tokens,prompt_tok_s,ttft_ms,slots_per_layer,vram_free_gib,hit_rate_pct,callback_ms,verify_ms,wait_ms,host_ms,plan_ms,actq_ms,jobs_ms,cpu_ms,stage_ms,commit_ms,draft_ms,adapt_wait_ms,adapt_join_ms,swaps_per_window,cpu_experts_ms,vram_hits_ms,pcie_ms,output_sha256,arm_confirmed,raw_timing,exit,timing_source,profile_source,callback_launch_ms,callback_primary_ms,callback_finish_ms,callback_other_ms,raw_profile,raw_dispatch,cli_wait_ms,cli_pool_ms,cli_host_ms,cli_commit_ms,cli_plan_ms,cli_actq_ms,cli_jobs_ms,cli_run_ms,cli_cpu_experts_distinct,cli_cpu_experts_routed,cli_swaps_total,cli_adapt_ms_per_round,spec_rounds,spec_accepted,spec_drafts,stream_slots_per_layer,exl3prof_count,exl3prof_plan_ms_window_median,exl3prof_prep_ms_window_median,exl3prof_join_ms_window_median,per_token_ms,phase_ple_ms,phase_embed_ms,phase_layers_ms,phase_head_ms,phase_readback_ms,phase_sample_ms,raw_phases,tgraph_wait_ms,tgraph_pool_ms,tgraph_flushes,tgraph_positions,ple_io,layer_balance_moves,layer_balance_min,layer_balance_max,layer_balance_total_slots,dispatch_printed_zero,exl3prof_plan_ms_window_mean,exl3prof_prep_ms_window_mean,exl3prof_join_ms_window_mean'
+HEADER='run,rep,prompt,domain,arm,spec,decode_tok_s,prompt_tokens,prompt_tok_s,ttft_ms,slots_per_layer,vram_free_gib,hit_rate_pct,callback_ms,verify_ms,wait_ms,host_ms,plan_ms,actq_ms,jobs_ms,cpu_ms,stage_ms,commit_ms,draft_ms,adapt_wait_ms,adapt_join_ms,swaps_per_window,cpu_experts_ms,vram_hits_ms,pcie_ms,output_sha256,arm_confirmed,raw_timing,exit,timing_source,profile_source,callback_launch_ms,callback_primary_ms,callback_finish_ms,callback_other_ms,raw_profile,raw_dispatch,cli_wait_ms,cli_pool_ms,cli_host_ms,cli_commit_ms,cli_plan_ms,cli_actq_ms,cli_jobs_ms,cli_run_ms,cli_cpu_experts_distinct,cli_cpu_experts_routed,cli_swaps_total,cli_adapt_ms_per_round,spec_rounds,spec_accepted,spec_drafts,stream_slots_per_layer,exl3prof_count,exl3prof_plan_ms_window_median,exl3prof_prep_ms_window_median,exl3prof_join_ms_window_median,per_token_ms,phase_ple_ms,phase_embed_ms,phase_layers_ms,phase_head_ms,phase_readback_ms,phase_sample_ms,raw_phases,tgraph_wait_ms,tgraph_pool_ms,tgraph_flushes,tgraph_positions,ple_io,layer_balance_moves,layer_balance_min,layer_balance_max,layer_balance_total_slots,dispatch_printed_zero,exl3prof_plan_ms_window_mean,exl3prof_prep_ms_window_mean,exl3prof_join_ms_window_mean'
 printf '%s\n' "$HEADER" >"$CSV"
 
 # Parse one run log and append its CSV row. $1 csv $2 log $3 run $4 prompt $5 domain
-# $6 arm $7 spec $8 engine exit code. Prints one status line; exits 0 iff the row is good.
+# $6 arm $7 spec $8 engine exit code $9 rep. Prints one status line; exits 0 iff the
+# row is good.
 parse_and_append() {
     python3 - "$@" <<'PY'
 import csv, hashlib, re, statistics, sys
 
-csv_path, log_path, run, prompt, domain, arm, spec, engine_exit = sys.argv[1:9]
+csv_path, log_path, run, prompt, domain, arm, spec, engine_exit, rep = sys.argv[1:10]
 engine_exit = int(engine_exit)
 try:
     log = open(log_path, errors="replace").read()
@@ -406,7 +432,7 @@ breakdown_ok = bool(timing_source) and (
 good = (engine_exit == 0 and arm_confirmed and core_ok and breakdown_ok)
 exit_col = engine_exit if engine_exit != 0 else (0 if good else 1)
 
-row = dict(run=run, prompt=prompt, domain=domain, arm=arm, spec=spec,
+row = dict(run=run, rep=rep, prompt=prompt, domain=domain, arm=arm, spec=spec,
            decode_tok_s=decode_tok_s, prompt_tokens=prompt_tokens,
            prompt_tok_s=prompt_tok_s, ttft_ms=ttft_ms,
            slots_per_layer=slots_per_layer, vram_free_gib=vram_free_gib,
@@ -463,9 +489,9 @@ if not good:
     why = (f"engine_exit={engine_exit} arm_confirmed={int(arm_confirmed)} "
            f"core_ok={int(core_ok)} breakdown_ok={int(breakdown_ok)} "
            f"timing_source={timing_source or 'none'} profile_source={profile_source or 'none'}")
-    print(f"[ab15] run {run} prompt={prompt} arm={arm} FAILED ({why}); log kept at {log_path}", file=sys.stderr)
+    print(f"[ab15] run {run} rep={rep} prompt={prompt} arm={arm} FAILED ({why}); log kept at {log_path}", file=sys.stderr)
 
-fields = ("run,prompt,domain,arm,spec,decode_tok_s,prompt_tokens,prompt_tok_s,ttft_ms,"
+fields = ("run,rep,prompt,domain,arm,spec,decode_tok_s,prompt_tokens,prompt_tok_s,ttft_ms,"
           "slots_per_layer,vram_free_gib,hit_rate_pct,callback_ms,verify_ms,wait_ms,host_ms,"
           "plan_ms,actq_ms,jobs_ms,cpu_ms,stage_ms,commit_ms,draft_ms,adapt_wait_ms,"
           "adapt_join_ms,swaps_per_window,cpu_experts_ms,vram_hits_ms,pcie_ms,output_sha256,"
@@ -484,7 +510,7 @@ fields = ("run,prompt,domain,arm,spec,decode_tok_s,prompt_tokens,prompt_tok_s,tt
 with open(csv_path, "a", newline="") as f:
     csv.DictWriter(f, fields).writerow({k: row.get(k, "") for k in fields})
 
-print(f"[ab15] run {run} prompt={prompt} arm={arm} decode={row['decode_tok_s'] or '-'} tok/s "
+print(f"[ab15] run {run} rep={rep} prompt={prompt} arm={arm} decode={row['decode_tok_s'] or '-'} tok/s "
       f"slots={row['slots_per_layer'] or '-'} free={row['vram_free_gib'] or '-'}GiB "
       f"callback={row['callback_ms'] or '-'}ms timing={timing_source or 'none'} "
       f"profile={profile_source or 'none'} arm_confirmed={int(arm_confirmed)} exit={exit_col}")
@@ -496,34 +522,43 @@ all_ok=1
 run=0
 for i in "${!PROMPTS[@]}"; do
     p="${PROMPTS[$i]}"
-    for arm in $(arms_for_prompt $((i + 1))); do
-        run=$((run + 1))
-        ids="$(ids_file_for "$p")"
-        log="$(log_file_for "$p" "$arm")"
-        tokens="$(cat "$ids")"
-        echo "[ab15] run $run prompt=$p arm=$arm: fresh process, MAX_NEW=$MAX_NEW SPEC=$SPEC, log=$log"
-        STRATA_EXL3_EMB="$arm" STRATA_DECODE_TIMING=1 STRATA_EXL3_PROF=1 \
-            TOKENS="$tokens" MAX_NEW="$MAX_NEW" SPEC="$SPEC" \
-            bash "$LAUNCHER" >"$log" 2>&1
-        engine_exit=$?
-        if ! parse_and_append "$CSV" "$log" "$run" "$p" "$(domain_of "$p")" "$arm" "$SPEC" "$engine_exit"; then
-            all_ok=0
-        fi
+    for rep in $(seq 1 "$REPS"); do
+        for arm in $(arms_for_prompt $((i + 1)) "$rep"); do
+            run=$((run + 1))
+            ids="$(ids_file_for "$p")"
+            log="$(log_file_for "$p" "$arm" "$rep")"
+            tokens="$(cat "$ids")"
+            echo "[ab15] run $run rep=$rep prompt=$p arm=$arm: fresh process, MAX_NEW=$MAX_NEW SPEC=$SPEC, log=$log"
+            STRATA_EXL3_EMB="$arm" STRATA_DECODE_TIMING=1 STRATA_EXL3_PROF=1 \
+                TOKENS="$tokens" MAX_NEW="$MAX_NEW" SPEC="$SPEC" \
+                bash "$LAUNCHER" >"$log" 2>&1
+            engine_exit=$?
+            if ! parse_and_append "$CSV" "$log" "$run" "$p" "$(domain_of "$p")" "$arm" "$SPEC" "$engine_exit" "$rep"; then
+                all_ok=0
+            fi
+        done
     done
 done
 
-# --- summaries: per-prompt values (n=1 per arm), per-prompt deltas (host - vram),
-# --- and the median delta overall and by domain. Printed and written to summary.md.
-python3 - "$CSV" "$SUMMARY" <<'PY'
+# --- summaries: per-prompt arm medians across reps, delta of medians,
+# --- per-rep paired deltas, within-arm spread, then across prompts the
+# --- median delta, favour counts with a plain sign-test style line, and
+# --- the verdict. Printed and written to summary.md.
+python3 - "$CSV" "$SUMMARY" "$REPS" <<'PY'
 import csv, statistics, sys
 from collections import defaultdict
 
 csv_path, summary_path = sys.argv[1], sys.argv[2]
+reps_arg = int(sys.argv[3]) if len(sys.argv) > 3 else 1
 rows = list(csv.DictReader(open(csv_path)))
 good = [r for r in rows if r["exit"] == "0"]
-by_prompt = defaultdict(dict)
+by_prompt = defaultdict(lambda: defaultdict(list))  # prompt -> arm -> [good rows by rep]
 for r in good:
-    by_prompt[r["prompt"]][r["arm"]] = r
+    by_prompt[r["prompt"]][r["arm"]].append(r)
+for _arms in by_prompt.values():
+    for _rows in _arms.values():
+        _rows.sort(key=lambda r: int(r.get("rep") or 1))
+max_rep = max((int(r.get("rep") or 1) for r in good), default=1)
 
 TIMING_COMPONENTS = [
     ("verify_ms", "verify"), ("wait_ms", "GPU-reach wait"), ("host_ms", "per-layer host"),
@@ -566,16 +601,39 @@ def fnum(r, k):
 def fmt(x, nd=2):
     return "" if x is None else f"{x:.{nd}f}"
 
-def delta(r, k):
-    a, b = fnum(r.get("vram", {}), k), fnum(r.get("host", {}), k)
+def med_col(rows_list, k):
+    vals = [v for v in (fnum(r, k) for r in rows_list) if v is not None]
+    return statistics.median(vals) if vals else None
+
+def spread_col(rows_list, k):
+    vals = [v for v in (fnum(r, k) for r in rows_list) if v is not None]
+    return (max(vals) - min(vals)) if len(vals) >= 2 else (0.0 if vals else None)
+
+def delta_of_medians(arms, k):
+    """Delta of medians (host med - vram med) for one prompt's {arm: [rows]}."""
+    a, b = med_col(arms.get("vram", []), k), med_col(arms.get("host", []), k)
     return None if a is None or b is None else b - a
+
+def paired_deltas(arms, k):
+    """Per-rep paired deltas host-vram, matched on the rep column."""
+    by_rep = {arm: {r.get("rep") or "1": fnum(r, k) for r in arms.get(arm, [])}
+              for arm in ("vram", "host")}
+    out = []
+    for rep in sorted(set(by_rep["vram"]) & set(by_rep["host"]), key=lambda x: int(x)):
+        a, b = by_rep["vram"][rep], by_rep["host"][rep]
+        if a is not None and b is not None:
+            out.append(b - a)
+    return out
+
+def delta(arms, k):
+    return delta_of_medians(arms, k)
 
 lines = []
 def out(s=""):
     lines.append(s)
     print(s)
 
-out("# ab15 summary: STRATA_EXL3_EMB host vs vram, 15 prompts x 2 arms (CLI runner)")
+out(f"# ab15 summary: STRATA_EXL3_EMB host vs vram, 15 prompts x 2 arms x {max_rep} rep(s) (CLI runner)")
 out()
 out(f"Rows: {len(rows)} total, {len(good)} exit=0, {len(rows) - len(good)} failed. "
     f"arm_confirmed=1 on {sum(r['arm_confirmed'] == '1' for r in rows)}/{len(rows)} rows. "
@@ -585,25 +643,43 @@ out(f"Rows: {len(rows)} total, {len(good)} exit=0, {len(rows) - len(good)} faile
     f"profile_source counts: " + ", ".join(
         f"{s}={sum(r['profile_source'] == s for r in rows)}"
         for s in sorted({r["profile_source"] for r in rows})) + ".")
-out("Medians are over prompts (n=1 per prompt per arm, so per-prompt values are the values).")
+out(f"Per-prompt arm values are medians across reps (max rep in these rows: {max_rep}); "
+    "across prompts, medians are over the per-prompt deltas of medians.")
+out("Paired deltas match host and vram rows on the rep column, host - vram.")
 out()
-out("## Per-prompt decode (host - vram)")
+out("## Per-prompt decode (arm medians across reps; delta of medians, host - vram)")
 out()
-out("| prompt | domain | decode vram | decode host | delta | slots vram | slots host | slot delta |")
-out("| --- | --- | --- | --- | --- | --- | --- | --- |")
+out("| prompt | domain | decode vram med | decode host med | delta of medians | paired deltas by rep | paired min | paired max | vram spread | host spread | slots vram med | slots host med |")
+out("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
 decode_deltas = defaultdict(list)
+embed_deltas_all = []
+spread_vram = []
+spread_host = []
 PROMPT_ORDER = [f"{d}{n}" for d in ("prose", "math", "science", "creative", "code") for n in (1, 2, 3)]
 for p in [x for x in PROMPT_ORDER if x in by_prompt] + sorted(set(by_prompt) - set(PROMPT_ORDER)):
-    r = by_prompt[p]
-    if "vram" not in r or "host" not in r:
-        out(f"| {p} | {r.get('vram', r.get('host', {})).get('domain', '')} | incomplete (one arm missing or failed) | | | | | |")
+    arms = by_prompt[p]
+    if not arms.get("vram") or not arms.get("host"):
+        dom = arms.get("vram", arms.get("host", [{}]))[0].get("domain", "")
+        out("| " + " | ".join([p, dom, "incomplete (one arm missing or failed)"] + [""] * 9) + " |")
         continue
-    d = delta(r, "decode_tok_s")
-    decode_deltas[r["vram"]["domain"]].append(d)
+    dom = arms["vram"][0]["domain"]
+    d = delta_of_medians(arms, "decode_tok_s")
+    decode_deltas[dom].append(d)
     decode_deltas["all"].append(d)
-    out(f"| {p} | {r['vram']['domain']} | {fmt(fnum(r['vram'], 'decode_tok_s'))} | "
-        f"{fmt(fnum(r['host'], 'decode_tok_s'))} | {fmt(d, 2)} | {r['vram']['slots_per_layer']} | "
-        f"{r['host']['slots_per_layer']} | {fmt(delta(r, 'slots_per_layer'), 0)} |")
+    paired = paired_deltas(arms, "decode_tok_s")
+    ed = delta_of_medians(arms, "phase_embed_ms")
+    if ed is not None:
+        embed_deltas_all.append(ed)
+    sv, sh = spread_col(arms["vram"], "decode_tok_s"), spread_col(arms["host"], "decode_tok_s")
+    if sv is not None:
+        spread_vram.append(sv)
+    if sh is not None:
+        spread_host.append(sh)
+    out(f"| {p} | {dom} | {fmt(med_col(arms['vram'], 'decode_tok_s'))} | "
+        f"{fmt(med_col(arms['host'], 'decode_tok_s'))} | {fmt(d, 2)} | "
+        f"{', '.join(fmt(x, 2) for x in paired)} | {fmt(min(paired) if paired else None, 2)} | "
+        f"{fmt(max(paired) if paired else None, 2)} | {fmt(sv, 2)} | {fmt(sh, 2)} | "
+        f"{fmt(med_col(arms['vram'], 'slots_per_layer'), 0)} | {fmt(med_col(arms['host'], 'slots_per_layer'), 0)} |")
 out()
 
 def median_table(title, components, key_tok):
@@ -615,16 +691,16 @@ def median_table(title, components, key_tok):
     overall = defaultdict(list)
     order = [x for x in PROMPT_ORDER if x in by_prompt] + sorted(set(by_prompt) - set(PROMPT_ORDER))
     for p in order:
-        r = by_prompt[p]
-        if "vram" not in r or "host" not in r:
+        arms = by_prompt[p]
+        if not arms.get("vram") or not arms.get("host"):
             continue
         cells = []
         for col, _ in components:
-            d = delta(r, col)
+            d = delta_of_medians(arms, col)
             cells.append(fmt(d, 3))
             if d is not None:
                 overall[col].append(d)
-                per_domain[r["vram"]["domain"]][col].append(d)
+                per_domain[arms["vram"][0]["domain"]][col].append(d)
         out(f"| {p} | " + " | ".join(cells) + " |")
     out()
     out("Median delta (host - vram) over prompts:")
@@ -643,9 +719,9 @@ def median_table(title, components, key_tok):
 has_timing = any(r["timing_source"] == "decode_timing" for r in good)
 has_cli = any(r["timing_source"] == "cli_stats" for r in good)
 if has_timing:
-    median_table("Per-prompt breakdown deltas, host - vram (decode-timing line)", TIMING_COMPONENTS, "decode_tok_s")
+    median_table("Per-prompt breakdown deltas (delta of arm medians across reps, host - vram; decode-timing line)", TIMING_COMPONENTS, "decode_tok_s")
 if has_cli:
-    median_table("Per-prompt breakdown deltas, host - vram (CLI --stats lines)", CLI_COMPONENTS, "decode_tok_s")
+    median_table("Per-prompt breakdown deltas (delta of arm medians across reps, host - vram; CLI --stats lines)", CLI_COMPONENTS, "decode_tok_s")
     _dz = sum(1 for r in good if r.get("dispatch_printed_zero") == "1")
     if _dz:
         out(f"Note: the dispatch line printed all zeros on {_dz} successful row(s) "
@@ -656,20 +732,48 @@ if not has_timing and not has_cli:
     out("No breakdown source (decode-timing or CLI stats) on any successful row.")
     out()
 
-out("## Median decode delta (host - vram), tok/s")
+out("## Across prompts: decode delta of medians (host - vram), tok/s")
 out()
-med_all = statistics.median(decode_deltas["all"]) if decode_deltas["all"] else None
-out(f"- all prompts (n={len(decode_deltas['all'])}): {fmt(med_all)}")
+_all = [d for d in decode_deltas["all"] if d is not None]
+med_all = statistics.median(_all) if _all else None
+out(f"- all prompts (n={len(_all)}): median {fmt(med_all)}")
 for dom in sorted(d for d in decode_deltas if d != "all"):
-    vals = decode_deltas[dom]
-    out(f"- {dom} (n={len(vals)}): {fmt(statistics.median(vals) if vals else None)}")
+    vals = [d for d in decode_deltas[dom] if d is not None]
+    out(f"- {dom} (n={len(vals)}): median {fmt(statistics.median(vals) if vals else None)}")
+pos = sum(1 for d in _all if d > 0)
+neg = sum(1 for d in _all if d < 0)
+tie = sum(1 for d in _all if d == 0)
+out(f"- favour host (delta > 0): {pos} prompts; favour vram: {neg}; tie: {tie} (n={len(_all)})")
+out(f"- sign-test style: {pos} of {len(_all)} prompts positive; under no effect the "
+    f"expected count is {len(_all) / 2:g} of {len(_all)}. (Plain count, no p-value.)")
 out()
-complete = (len(rows) == 30 and len(good) == 30
+out("## Across prompts: embed phase delta of medians (phase_embed_ms, host - vram; lower is better)")
+out()
+_emb_pos = sum(1 for d in embed_deltas_all if d > 0)
+_emb_neg = sum(1 for d in embed_deltas_all if d < 0)
+_emb_tie = sum(1 for d in embed_deltas_all if d == 0)
+_med_emb = statistics.median(embed_deltas_all) if embed_deltas_all else None
+out(f"- all prompts (n={len(embed_deltas_all)}): median {fmt(_med_emb, 3)} ms")
+out(f"- favour host (embed delta < 0, host phase lower): {_emb_neg} prompts; "
+    f"favour vram: {_emb_pos}; tie: {_emb_tie} (n={len(embed_deltas_all)})")
+out(f"- sign-test style: {_emb_neg} of {len(embed_deltas_all)} prompts favour host "
+    f"(lower embed on host); under no effect the expected count is "
+    f"{len(embed_deltas_all) / 2:g} of {len(embed_deltas_all)}. (Plain count, no p-value.)")
+out()
+out("## Within-arm run-to-run spread (max-min decode tok/s across reps, per prompt)")
+out()
+_spread_note = " (R=1 here: spread is 0 by construction with one run per arm.)" if max_rep < 2 else ""
+out(f"- median spread across prompts: vram {fmt(statistics.median(spread_vram) if spread_vram else None)} tok/s, "
+    f"host {fmt(statistics.median(spread_host) if spread_host else None)} tok/s "
+    f"(per-prompt spreads are in the decode table above){_spread_note}")
+out()
+expected_rows = 30 * reps_arg
+complete = (len(rows) == expected_rows and len(good) == expected_rows
             and all(r["arm_confirmed"] == "1" for r in rows))
 out("## Data-completeness verdict")
 out()
-out(f"{'PASS' if complete else 'FAIL'}: 30/30 rows exit=0 and arm confirmed on every row"
-    f" (got {len(good)}/30 exit=0, arm_confirmed=1 on {sum(r['arm_confirmed'] == '1' for r in rows)}/30)."
+out(f"{'PASS' if complete else 'FAIL'}: {expected_rows} rows exit=0 and arm confirmed on every row"
+    f" (got {len(good)}/{expected_rows} exit=0 of {len(rows)} rows, arm_confirmed=1 on {sum(r['arm_confirmed'] == '1' for r in rows)}/{len(rows)})."
     " This verdict covers data completeness only; whether the decode delta and its"
     " breakdown favour host is read from the tables above.")
 out()

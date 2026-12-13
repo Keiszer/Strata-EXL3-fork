@@ -2,11 +2,13 @@
 
 A/B of the new embedding-placement switch on Qwen3.8-Flash-Next EXL3
 (Coder-pruned): arm `vram` keeps the token embedding in VRAM, arm `host`
-keeps it in pinned host RAM (`STRATA_EXL3_EMB=host`). Fifteen prompts, one
-run per prompt per arm, 128 generated tokens, decode throughput and the
-token-generation pipeline breakdown recorded per run. This harness has not
-been run yet when written; it makes no speed claim. Numbers appear only
-once `results.csv` and `summary.md` exist beside this file.
+keeps it in pinned host RAM (`STRATA_EXL3_EMB=host`). Fifteen prompts,
+`--reps` replicates per prompt per arm (default 1; `--reps 3` is 3 runs per
+prompt per arm, 90 total), 128 generated tokens, decode throughput and the
+token-generation pipeline breakdown recorded per run. An `--reps 1` run has
+been done (2026-12-13, logs beside this file); the `--reps 3` run is the
+replication run this harness now supports. It makes no speed claim beyond
+what its own `results.csv` and `summary.md` contain.
 
 ## Why the CLI runner and not the serve path
 
@@ -43,9 +45,28 @@ bash examples/qwen38-pruned-pinned.sh > <per-run log> 2>&1
 
 `SPEC=6` is the generation studies' setting. `STRATA_DECODE_TIMING=1` and
 `STRATA_EXL3_PROF=1` are set in both arms: instrumentation, not treatment.
-The two arms are ABBA-interleaved within each prompt (prompt 1: vram then
-host; prompt 2: host then vram; alternating), 30 runs total, numbered 1 to
-30 in execution order. GPU work is serialized by one `flock` on
+Replicates: `--reps N` (default 1) runs each (prompt, arm) pair N times,
+each in a fresh process under the same single flock: 15 × 2 × N runs (30 at
+N=1, 90 at N=3), numbered in execution order, with a `rep` column (1..N) on
+every row.
+
+Arm order within a prompt is set by (rep + prompt index) parity, prompt
+index 1-based in the order prose1–3, math1–3, science1–3, creative1–3,
+code1–3: vram runs first when the sum is even, host first when it is odd.
+
+| prompt index | rep 1 | rep 2 | rep 3 |
+| --- | --- | --- | --- |
+| odd (1, 3, 5, …) | vram, host | host, vram | vram, host |
+| even (2, 4, 6, …) | host, vram | vram, host | host, vram |
+
+So at `--reps 3` every prompt runs in both orders (twice in its majority
+order, once in the other), and at `--reps 1` this is the original
+ABBA-within-prompt alternation (prompt 1: vram, host; prompt 2: host,
+vram). Why: this machine has a documented slow/fast regime (CONTINUE.md),
+so runs minutes apart can land in different regimes. Adjacent arm pairs
+keep both arms in the same regime window, and flipping which arm goes
+first by rep means neither arm is always first (or always second, right
+after the other arm) within a prompt across reps. GPU work is serialized by one `flock` on
 `~/strata-bench.lock` held for the whole script, so invoke `ab15.sh`
 without an outer lock (CONTINUE.md: scripts with their own flock are
 invoked without an outer lock). No other lock is taken.
@@ -53,22 +74,44 @@ invoked without an outer lock). No other lock is taken.
 ## How to run
 
 ```sh
-bench/results/2026-12-13-exl3-host-embedding/ab15/ab15.sh --dry-run   # the 30 commands + every pattern; launches nothing, takes no lock, writes nothing
-bench/results/2026-12-13-exl3-host-embedding/ab15/ab15.sh             # the real A/B
+bench/results/2026-12-13-exl3-host-embedding/ab15/ab15.sh --dry-run           # the 30 commands + every pattern; launches nothing, takes no lock, writes nothing
+bench/results/2026-12-13-exl3-host-embedding/ab15/ab15.sh --dry-run --reps 3  # the 90 commands; same guarantees
+bench/results/2026-12-13-exl3-host-embedding/ab15/ab15.sh                     # the real A/B at --reps 1 (30 runs)
+bench/results/2026-12-13-exl3-host-embedding/ab15/ab15.sh --reps 3             # the real A/B at --reps 3 (90 runs)
 ```
 
 Outputs in this directory: `results.csv`, `summary.md`, and one log per
-run (`<prompt>-<arm>.log`, e.g. `prose1-host.log`). Nothing is overwritten
-silently: an existing `results.csv`, `summary.md`, or per-run log is moved
-to `<name>.prev-<timestamp>` with a printed line before the run starts. A
+run (`<prompt>-<arm>-r<rep>.log`, e.g. `prose1-host-r2.log`). Nothing is
+overwritten silently: an existing `results.csv`, `summary.md`, or per-run
+log (including the pre-reps `<prompt>-<arm>.log` naming) is moved to
+`<name>.prev-<timestamp>` with a printed line, once at script start — not
+per rep. A
 failed run writes a row with `exit` != 0 and empty metrics (the raw lines
 and provenance columns stay, so the failure can be diagnosed from the CSV
 alone), and the script exits 1 after the summaries if any row failed.
 
 At the end the script prints the summaries and writes the same text to
-`summary.md`: per-prompt values per arm (n=1, so the medians are the
-values), the per-prompt delta host − vram for decode tok/s and for each
-breakdown component, and the median delta over all prompts and per domain.
+`summary.md`. Reading it:
+
+- Per prompt: each arm's median decode tok/s across reps, the delta of
+  medians (host − vram), the per-rep paired deltas (host and vram rows
+  matched on the `rep` column) with their min and max, the within-arm
+  spread per arm (max − min decode tok/s across reps — what R=3 bought
+  you), and median slots/layer per arm.
+- Across the 15 prompts: the median delta of medians for decode, overall
+  and per domain; how many prompts favour host, vram, or tie; and a plain
+  sign-test style line (k of n prompts positive, expected n/2 — 7.5 of 15
+  — under no effect; a count, not a p-value). The same block for the
+  embed phase (`phase_embed_ms`, lower is better: favouring host means
+  the host embed phase is lower). The median within-arm spread across
+  prompts is printed next to these, so the delta is never read alone.
+- Breakdown tables: per prompt, the delta of arm medians across reps
+  (host − vram) for each component, then the median of those deltas over
+  prompts, overall and per domain.
+
+Honest limit: n=3 medians reduce run-to-run noise, but they still cannot
+resolve a 1–2% decode effect if the within-arm spread is larger than
+that. The spread columns are there so the reader can see whether it is.
 
 ## Arm confirmation
 
@@ -147,7 +190,7 @@ Optional (recorded when present, never fail the row):
   `layer_balance_*`
 
 Columns: the required set is
-`run,prompt,domain,arm,spec,decode_tok_s,prompt_tokens,prompt_tok_s,ttft_ms,slots_per_layer,vram_free_gib,hit_rate_pct,callback_ms,verify_ms,wait_ms,host_ms,plan_ms,actq_ms,jobs_ms,cpu_ms,stage_ms,commit_ms,draft_ms,adapt_wait_ms,adapt_join_ms,swaps_per_window,cpu_experts_ms,vram_hits_ms,pcie_ms,output_sha256,arm_confirmed,raw_timing,exit`,
+`run,rep,prompt,domain,arm,spec,decode_tok_s,prompt_tokens,prompt_tok_s,ttft_ms,slots_per_layer,vram_free_gib,hit_rate_pct,callback_ms,verify_ms,wait_ms,host_ms,plan_ms,actq_ms,jobs_ms,cpu_ms,stage_ms,commit_ms,draft_ms,adapt_wait_ms,adapt_join_ms,swaps_per_window,cpu_experts_ms,vram_hits_ms,pcie_ms,output_sha256,arm_confirmed,raw_timing,exit`,
 plus provenance and split columns (`timing_source`, `profile_source`,
 `callback_launch_ms`, `callback_primary_ms`, `callback_finish_ms`,
 `callback_other_ms`, `raw_profile`, `raw_dispatch`, the `cli_*` CLI-stats
@@ -221,8 +264,10 @@ the same real-log evidence above.
 
 Machine-checkable from `results.csv` and `summary.md` alone:
 
-1. 30 rows, all `exit=0`, `arm_confirmed=1` on all 30 (host lines present
-   on host rows, no embedding line on vram rows).
+1. 15 × 2 × reps rows (30 at `--reps 1`, 90 at `--reps 3`), all `exit=0`,
+   `arm_confirmed=1` on every row (host lines present on host rows, no
+   embedding line on vram rows), with `rep` covering 1..reps for every
+   prompt and arm.
 2. No missing required metric on any row: decode tok/s, prompt
    tokens/tok/s, slots/layer and GiB free, and a breakdown from one
    labelled source (`timing_source` the same on both arms of a prompt
@@ -234,8 +279,10 @@ Machine-checkable from `results.csv` and `summary.md` alone:
    table is 1,184 MiB on this model (248,320 × 2,560 BF16, `generate.cpp:4275`),
    about 17 slots/layer at 1.50 MiB per slot (plan.md, measured on the
    RX 9070 verification logs). The slot delta is printed per prompt.
-4. A decode delta (host − vram, tok/s) with its sign, per prompt and as a
-   median overall and by domain, with the breakdown deltas beside it
+4. A decode delta (host − vram, tok/s) with its sign, per prompt (delta of
+   arm medians, with per-rep paired deltas and within-arm spreads beside
+   it) and as a median across prompts overall and by domain, with the
+   favour counts and sign-test style line and the breakdown deltas
    explaining where the time went or was saved. There is no numeric
    threshold in this harness; the sign and the breakdown are the result,
    and whether it justifies changing any default is a separate decision
