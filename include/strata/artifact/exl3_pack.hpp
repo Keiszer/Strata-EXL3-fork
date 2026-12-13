@@ -18,12 +18,25 @@
 #include <vector>
 
 #include "strata/core/weights.hpp"
+#include "strata/core/geometry.hpp"
 
 namespace strata {
 
 class Exl3Model;
 
 namespace core {
+
+/// Reads `num_experts` / `num_experts_per_tok` (or DeepSeek's `n_routed_experts`) out of a model
+/// directory's config.json into `g`, checking `text_config` first.
+///
+/// The compiled ModelGeometry defaults to the canonical Flash-Next 512x10, but a pruned variant
+/// (GSQ-RCO Coder) ships fewer experts, and the router GEMV, the MoE buffers and the top-k all key
+/// off `g.n_expert` / `g.n_expert_used`. The GGUF path resolves these at run time via
+/// geometry_from_gguf(); the EXL3 path has no GGUF metadata, so it resolves them here instead.
+///
+/// Returns false (leaving the struct defaults untouched) when the file, the object or the keys are
+/// absent - so a 512-expert model and a dir with no config.json behave exactly as before.
+bool exl3_geometry_from_config(const std::string& dir, ModelGeometry& g);
 
 class Exl3Pack {
 public:

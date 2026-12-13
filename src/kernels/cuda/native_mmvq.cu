@@ -1169,11 +1169,14 @@ static bool s26_tsum_on() {
 // window's q|k|v and qkv|z bundles.  The remap is PAIR's with explicit per-matrix block counts (b1, b2), and
 // n_out is reassigned with the matrix so each y keeps its own stride; every output's code is again the single
 // matrix's, so the bundle is bitwise the sequential calls (as with ROWS, one-vs-two rows per block agree bitwise).
-template<typename F, int NCOLS, int NW, int ROWS, bool TS = false, bool PAIR = false, bool MULTI = false>
+template<typename F, int NCOLS, int NW, int ROWS, bool TS = false, bool PAIR = false, bool MULTI = false,
+         bool INDEXED = false>
 __launch_bounds__(NW * WARP, (ROWS <= 2 ? 4 : 1))
 __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w, const Q81Block* x_, float* y_,
                                          int n_in, int n_out,
-                                         const typename F::Block* __restrict__ w2 = nullptr, float* __restrict__ y2 = nullptr,
+                                         // The indexed head needs a row map instead of a second matrix.
+                                         const std::conditional_t<INDEXED, int32_t, typename F::Block>* __restrict__ aux = nullptr,
+                                         float* __restrict__ y2 = nullptr,
                                          const typename F::Block* __restrict__ w3 = nullptr, float* __restrict__ y3 = nullptr,
                                          int n2 = 0, int n3 = 0, int b1 = 0, int b2 = 0) {
     const Q81Block* STRATA_PDL_RESTRICT x = x_;   // __restrict__ below sm_70 only (pdl.hpp, #1469)
@@ -1183,13 +1186,16 @@ __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w
     int bxi = int(blockIdx.x);
     if constexpr (MULTI) {
         if (bxi >= b1) {
-            bxi -= b1; w = w2; y = y2; n_out = n2;
+            bxi -= b1; w = aux; y = y2; n_out = n2;
             if (w3 != nullptr && bxi >= b2) { bxi -= b2; w = w3; y = y3; n_out = n3; }
         }
     } else if constexpr (PAIR) {
-        if (bxi >= n_out / ROWS) { bxi -= n_out / ROWS; w = w2; y = y2; }
+        if (bxi >= n_out / ROWS) { bxi -= n_out / ROWS; w = aux; y = y2; }
     }
     const int row0 = ROWS * bxi;
+    static_assert(!INDEXED || (!PAIR && !MULTI && ROWS == 1));
+    int source_row = row0;
+    if constexpr (INDEXED) source_row = aux[row0];
     const int blocks_per_row = n_in / F::DIV;
     const int x_stride = n_in / Q8K;                   // Q8_1 blocks per activation column
     float tmp[NCOLS][ROWS] = {};
@@ -1202,7 +1208,7 @@ __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w
         if (kbx < blocks_per_row) {
 #pragma unroll
             for (int i = 0; i < ROWS; ++i)
-                if (row0 + i < n_out) w0[i] = F::load(w + std::size_t(row0 + i) * blocks_per_row + kbx, kqs);
+                if (row0 + i < n_out) w0[i] = F::load(w + std::size_t(source_row + i) * blocks_per_row + kbx, kqs);
         }
         pdl_trigger();
         pdl_wait();
@@ -1225,7 +1231,7 @@ __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) {
             if (row0 + i < n_out) {
-                const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
+                const std::size_t block = std::size_t(source_row + i) * blocks_per_row + kbx;
                 const typename F::W wv = F::load(w + block, kqs);      // once per (row, block)
 #pragma unroll
                 for (int j = 0; j < NCOLS; ++j)                         // then per column
@@ -2757,6 +2763,34 @@ bool native_mmvq_bunch_wide(int ggml_type, const void* w1, const void* w2, const
     launch_check();
     return true;
 }
+
+#if defined(__HIPCC__)
+void native_q8_0_mmvq_indexed(const void* weights, const void* x_q8_1, const int32_t* rows,
+                             float* y, int n_in, int n_out, int ncols, void* stream) {
+    validate_shape(n_in, ncols, 32);
+    if (n_out <= 0) throw std::invalid_argument("indexed head requires positive row count");
+    validate_pointer(weights);
+    validate_pointer(rows);
+    validate_pointer(x_q8_1);
+    validate_pointer(y);
+    validate_stream(stream);
+    const auto s = static_cast<cudaStream_t>(stream);
+    using F = SmallTraits<Q80Block, 8>;
+    const dim3 threads(WARP, WARPS);
+    // One block per selected token. Keep the same reduction as the full Q8 head.
+#define STRATA_DF2_ROWS(N) case N: \
+    native_mmvq_multi_kernel<F, N, WARPS, 1, false, false, false, true> \
+        <<<unsigned(n_out), threads, 0, s>>>(static_cast<const Q80Block*>(weights), \
+            static_cast<const Q81Block*>(x_q8_1), y, n_in, n_out, rows); break
+    switch (ncols) {
+        STRATA_DF2_ROWS(1); STRATA_DF2_ROWS(2); STRATA_DF2_ROWS(3); STRATA_DF2_ROWS(4);
+        STRATA_DF2_ROWS(5); STRATA_DF2_ROWS(6); STRATA_DF2_ROWS(7);
+        default: throw std::invalid_argument("indexed draft head requires 1..7 columns");
+    }
+#undef STRATA_DF2_ROWS
+    launch_check();
+}
+#endif
 
 void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {

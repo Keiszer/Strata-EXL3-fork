@@ -172,6 +172,65 @@ bool recon_batch_parity(int device) {
     return ok;
 }
 
+// Plain and grouped paths on the pruned Qwen shape. Gate/up have 160 tiles
+// and down has 40, exercising both full and partially empty K splits.
+// Run with STRATA_EXL3_RDNA=1 STRATA_EXL3_K25_UNPACK=1 on RDNA.
+bool k25_geometry(int device) {
+    check(cudaSetDevice(device));
+    constexpr int width = 2560, hidden = 640;
+    std::mt19937 rng(82578);
+    Matrix gate(2,2,rng,width,hidden,1), up(2,2,rng,width,hidden,1);
+    Matrix down(2,2,rng,hidden,width,1), integer_down(2,2,rng,hidden,width);
+    std::vector<uint16_t> x(width), y(8 * width);
+    for (auto& v : x) v = half(((int)(rng() % 1000) - 500) * 0.001f);
+    auto g = gate.project(x.data());
+    const auto u = up.project(x.data());
+    for (int i = 0; i < hidden; ++i) {
+        const float v = fp32(g[i]);
+        g[i] = half(v / (1 + std::exp(-v)) * fp32(u[i]));
+    }
+    const auto ref = down.project(g.data()), other = integer_down.project(g.data());
+    Buffer<uint16_t> dx(width), dy(y.size());
+    check(cudaMemcpy(dx.p, x.data(), x.size()*2, cudaMemcpyHostToDevice));
+    Exl3MoeWorkspace workspace;
+    Exl3Mat gates[] = {gate.gpu, gate.gpu}, ups[] = {up.gpu, up.gpu};
+    bool ok = true;
+    Buffer<int> rows(8);
+    check(cudaMemset(rows.p, 0, 8 * sizeof(int)));
+    workspace.reserve_small_m(8, 2, width, hidden, width);
+    workspace.reserve_runtime_scratch(8, width, hidden, width);
+    for (int group_rows : {0, 1, 2, 4}) {
+        if (group_rows && !exl3_fused_multirow_supported()) continue;
+        for (bool mixed : {false, true}) {
+            // A final K2 descriptor must select the general plain kernel.
+            // Grouped calls dispatch by rate within the same batch.
+            Exl3Mat downs[] = {down.gpu, mixed ? integer_down.gpu : down.gpu};
+            const int routes = 2 * std::max(1, group_rows);
+            if (group_rows) {
+                int first[] = {0, group_rows}, sizes[] = {group_rows, group_rows};
+                exl3_moe_rows_grouped(gates, ups, downs, first, sizes, 2, routes,
+                                      dx.p, rows.p, dy.p, nullptr, workspace, true);
+            } else {
+                exl3_moe_rows_part(gates, ups, downs, routes, dx.p, dy.p, nullptr, &workspace);
+            }
+            check(cudaMemcpy(y.data(), dy.p, routes * width * 2, cudaMemcpyDeviceToHost));
+            double num = 0, den = 0;
+            for (int i = 0; i < routes * width; ++i) {
+                const double expected = fp32((mixed && i >= routes / 2 * width ? other : ref)[i % width]);
+                const double delta = fp32(y[i]) - expected;
+                num += delta * delta;
+                den += expected * expected;
+            }
+            const double rel = std::sqrt(num / (den + 1e-30));
+            const bool pass = std::isfinite(rel) && rel < 0.02;
+            std::printf("device=%d K2.5 geometry=2560/640 group_rows=%d mixed=%d relative_error=%.5g %s\n",
+                        device, group_rows, mixed, rel, pass ? "PASS" : "FAIL");
+            ok = ok && pass;
+        }
+    }
+    return ok;
+}
+
 bool real_geometry(int device) {
     check(cudaSetDevice(device));
     std::mt19937 rng(104729);
@@ -1611,6 +1670,11 @@ int main(int argc, char** argv) {
     }
     int count=0;
     if (cudaGetDeviceCount(&count)!=cudaSuccess || count==0) { std::puts("SKIP: no CUDA device"); return 77; }
-    try { bool ok=true; for(int d=0;d<count;++d) ok=run_device(d)&&ok; return ok?0:1; }
+    const bool k25 = argc > 1 && std::strcmp(argv[1], "--k25") == 0;
+    try {
+        bool ok = true;
+        for (int d = 0; d < count; ++d) ok = (k25 ? k25_geometry(d) : run_device(d)) && ok;
+        return ok ? 0 : 1;
+    }
     catch(const std::exception& e) { std::fprintf(stderr,"FAIL: %s\n",e.what()); return 1; }
 }

@@ -383,6 +383,15 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
                   PoolFn pool, HitFn hits, void* user, bool overlap, void* stream, std::string& err,
                   float* dump_layers = nullptr, SessionLoopScratch* scratch = nullptr);
 
+// Host IDs, device activations and device outputs. The callback must complete
+// every write before returning and must never wait on the graph's own stream.
+struct DeviceExpertPool {
+    void* user = nullptr;
+    bool (*run)(void*, int layer, const float* x, const int32_t* ids,
+                int tokens, int k, float* out) = nullptr;
+    explicit operator bool() const { return run != nullptr; }
+};
+
 // ================================ plan v0.3 P3: THE WHOLE TOKEN AS ONE GRAPH ================================
 //
 // Under WDDM every graph launch costs ~0.3-0.4 ms of submission latency, and the per-layer loop above makes 96
@@ -397,6 +406,8 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
 // Same kernels, same order per layer as `session_loop`, so the token is bitwise the same.  No VRAM expert tier
 // yet (the hit decision is a host step between ring and post); the caller falls back to `session_loop` then.
 struct TokenGraph {
+    DeviceExpertPool device_pool;
+    float* device_parts = nullptr;
     cudaGraphExec_t exec = nullptr;
     bool captured = false;
     int64_t n_layers = 0;

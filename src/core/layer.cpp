@@ -20,6 +20,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_gdn.hpp"
+#include "strata/kernels/q8_half.hpp"
 #include "strata/kernels/native_gdn_preprocess.hpp"
 #include "strata/kernels/native_router.hpp"
 #include "strata/kernels/native_qsa.hpp"
@@ -43,6 +44,10 @@
 #include <memory>
 #include <vector>
 namespace strata::core {
+#if defined(STRATA_USE_HIP)
+namespace { bool g_q8_half = false; }
+void layer_set_q8_half(bool enabled) { g_q8_half = enabled; }
+#endif
 namespace { bool g_shared_early = true; bool g_fused_gr = false; bool g_fast_attn = true; bool g_publish_kernel = true; bool g_fused_gdn = true; bool g_fast_select = true; }
 namespace {constexpr int Q8K_BYTES_PER_BLOCK = 292;
 constexpr int Q8K_ELEMS_PER_BLOCK = 256;
@@ -168,6 +173,15 @@ bool gemv_quantized(const WeightRef& w, const Planes& p, const strata::kernels::
             return false;
         }
         try {
+#if defined(STRATA_USE_HIP)
+            // Enable for the whole direct-Q8 table. A mixed QKV group would invalidate
+            // x_q8_1_ready, since this path does not write the shared scratch.
+            if (g_q8_half) {
+                if (w.native_type != 8) throw std::invalid_argument("expected Q8_0");
+                q8_half_gemv(w.native_data, x_f32, y, (int)n_in, (int)n_out, stream);
+                return true;
+            }
+#endif
             // Plan v0.3 P3: a caller whose previous native projection quantized the SAME x into the shared
             // scratch, with no native projection in between, passes x_q8_1_ready and the quantize is skipped.
             if (!x_q8_1_ready) native_quantize_q8_1(x_f32, w.native_q8_1, (int) n_in, 1, stream);
@@ -399,6 +413,11 @@ if (native_router_enabled() && native_router_topk_supported((int) g.n_expert, (i
 //      so a CPU pool can start on them while the GPU keeps working.  Both the copy and the ring are
 //      captured into `G[l]` like anything else - a kernel writing mapped pinned memory, which round 209
 //      measured the host seeing 0.050 ms into a 39.8 ms graph.
+#if defined(STRATA_USE_HIP)
+if (db && db->ids_only) {
+    strata::kernels::doorbell_publish_ids(b.ids, (int) k, db->d_ids, db->d_seq, (uint32_t) (layer + 1), stream);
+} else
+#endif
 if (db != nullptr && g_publish_kernel) {
     strata::kernels::doorbell_publish(x, b.ids, b.weights, g.n_embd, k, db->d_x_f, db->d_ids, db->d_weights, db->d_seq,
                                       stream);

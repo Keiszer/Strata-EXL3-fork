@@ -1083,6 +1083,78 @@ __device__ __forceinline__ float rdna_fdot2(__half2 a, __half2 b, float c) {
     return fmaf(__half2float(__high2half(a)), __half2float(__high2half(b)), c + lo);
 }
 
+inline bool k25_unpack_enabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("STRATA_EXL3_K25_UNPACK");
+        return value && value[0] == '1';
+    }();
+    return enabled;
+}
+
+// A native K2.5 column reads four runs ending at 10, 30, 50, 70 bits
+// relative to 80*(col%8) + 10*(col/8). These ends have 22, 2, 14, 26
+// bits of padding before adjusting for offset. Crossing a word boundary
+// advances both funnel operands. Only word zero needs the ring wrap.
+__device__ __forceinline__ void k25_column(const uint32_t* tile, int col, uint32_t (&runs)[4]) {
+    const int word = ((col & 7) * 5) >> 1;
+    const int offset = (col & 1) * 16 + (col >> 3) * 10;
+    const uint32_t a = tile[word ? word - 1 : 19], b = tile[word];
+    const uint32_t c = tile[word + 1], d = tile[word + 2];
+    runs[0] = rdna_funnel(offset > 22 ? c : b, offset > 22 ? b : a, (22 - offset) & 31);
+    runs[1] = rdna_funnel(offset >  2 ? c : b, offset >  2 ? b : a, ( 2 - offset) & 31);
+    runs[2] = rdna_funnel(offset > 14 ? d : c, offset > 14 ? c : b, (14 - offset) & 31);
+    runs[3] = rdna_funnel(d, c, 26 - offset);
+}
+
+template<int T>
+__global__ void __launch_bounds__(256, 4) gemv_k25_kernel(
+        const float* __restrict__ xh, const Exl3Mat* __restrict__ mats, float* __restrict__ z, int ki, int nj) {
+    static_assert(8 % T == 0, "FFN dimensions are multiples of eight tiles");
+    const int e = blockIdx.z, col = threadIdx.x & 15, sub = threadIdx.x >> 4;
+    const auto* tr = reinterpret_cast<const uint32_t*>(mats[e].trellis);
+    const int cid = blockIdx.y * 16 + sub, ns = gridDim.y * 16;
+    // A plain launch has ns = round_up(ki, 16), so each slice has zero
+    // or one tile. floor(ki * cid / ns) = cid - ceil((ns-ki) * cid / ns).
+    // Count skipped slots to avoid overflowing ki * cid on wide matrices.
+    const int pad = ns - ki;
+    const int skipped = (pad * cid + ns - 1) / ns;
+    float acc[T] = {};
+    if (pad * (cid + 1) <= skipped * ns) {
+        const int i = cid - skipped;
+        const float* x = xh + ((long)e * ki + i) * 16;
+        uint32_t runs[T][4];
+        #pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const int j = blockIdx.x + t * gridDim.x;
+            k25_column(tr + ((size_t)i * nj + j) * 20, col, runs[t]);
+        }
+        #pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            const int q = (r >> 1) & 3;
+            // Each run contains four windows ending 8, 5, 3, 0 bits
+            // before its end. The hash consumes only the low 16 bits.
+            const int shift = (r < 8 ? 8 : 3) - (r & 1) * 3;
+            #pragma unroll
+            for (int t = 0; t < T; ++t) {
+                const uint32_t sum = rdna_bytesum(rdna_hash16_lo(runs[t][q] >> shift));
+                // 0x6400..0x67fc represents exactly 1024 + the four-byte sum.
+                const float w = __half2float(__ushort_as_half((uint16_t)sum)) * 0.00676727294921875f - 10.3828125f;
+                acc[t] += x[r] * w;
+            }
+        }
+    }
+    __shared__ float red[T][16][16];
+    #pragma unroll
+    for (int t = 0; t < T; ++t) red[t][sub][col] = acc[t];
+    __syncthreads();
+    if (sub < T) {
+        float sum = 0;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) sum += red[sub][j][col];
+        atomicAdd(z + ((long)e * nj + blockIdx.x + sub * gridDim.x) * 16 + col, sum);
+    }
+}
+
 // Run geometry: per run q, the funnel's two dword indices (ring) and base shift, packed like wo[]
 // above (wlo | whi << 8 | sh << 16).  K <= 5: one funnel per run; K >= 6: two pair funnels.
 struct RdnaRun { int wlo, whi, sh; };
@@ -2402,7 +2474,7 @@ uint16_t* moe_run_experts_dev(Exl3Mat* d_gate, Exl3Mat* d_up, Exl3Mat* d_down, i
                               const uint16_t* x, cudaStream_t st, Exl3MoeWorkspace& owner,
                               long x_stride, const int* input_rows, int k, int ff, int n,
                               uint16_t* direct_out = nullptr, int native_rates = 0,
-                              bool band8 = false) {
+                              bool band8 = false, [[maybe_unused]] bool k25 = false) {
     const bool native = native_rates != 0;
     auto& w = owner.implementation();
     uint16_t* d_g = w.g.p; uint16_t* d_u = w.u.p; uint16_t* d_h = w.h.p;
@@ -2567,7 +2639,9 @@ uint16_t* moe_run_experts_dev(Exl3Mat* d_gate, Exl3Mat* d_up, Exl3Mat* d_down, i
             postscale_batched_kernel<Masked><<<dim3(outputs / HAD, n_experts), HAD, 0, st>>>(w.partials.p, mats, out, outputs, parts);
         } else {
 #if defined(STRATA_WMMA_GFX11)
-            if (rdna == 1)
+            if (k25 && rdna == 1)
+                gemv_k25_kernel<GEMV_T><<<grid, 256, 0, st>>>(d_xh, mats, d_z, ki16, outputs / 16);
+            else if (rdna == 1)
                 band8_dispatch(band8, [&](auto b8) {
                     constexpr bool B8 = decltype(b8)::value;
                     gemv_batched_rdna_kernel<GEMV_T, false, 1, false, false, false, false, B8><<<grid, 256, 0, st>>>(d_xh, d_xh16, mats, d_pinv, d_z);
@@ -2672,7 +2746,12 @@ uint16_t* moe_run_experts(const Exl3Mat* gate, const Exl3Mat* up, const Exl3Mat*
     }
     bool native = false;
     int native_rates = 0;
+    bool k25 = false;
 #if defined(STRATA_WMMA_GFX11)
+    k25 = !input_rows && !band8 && k25_unpack_enabled();
+    for (int e = 0; k25 && e < n_experts; ++e)
+        for (const Exl3Mat* m : {&gate[e], &up[e], &down[e]})
+            k25 = k25 && m->bits == 2 && m->frac == 1 && m->cb == 2;
     static const bool native_on = [] {
         const char* e = std::getenv("STRATA_EXL3_RDNA_NATIVE"); return e && e[0] == '1';
     }();
@@ -2692,7 +2771,7 @@ uint16_t* moe_run_experts(const Exl3Mat* gate, const Exl3Mat* up, const Exl3Mat*
 #endif
     return moe_run_experts_dev(d_gate, d_up, d_down, n_experts, x, st, owner,
                               x_stride, input_rows, k, ff, n, direct_out, native ? native_rates : 0,
-                              band8);
+                              band8, k25);
 }
 
 }  // namespace
@@ -2918,6 +2997,14 @@ uint16_t* moe_run_experts_grouped_dev(const Exl3Mat* d_gate, const Exl3Mat* d_up
                     constexpr int R = decltype(r_tag)::value;
                     constexpr bool F = decltype(f_tag)::value;
                     constexpr int KB = decltype(kb_tag)::value;
+                    if constexpr (F && KB == 2 && !Band8) {
+                        if (k25_unpack_enabled()) {
+                            rdna_native::gemv_grouped<F, R, true, false, KB, Band8, true, true><<<grid_gu, 256, smem_gu, st>>>(
+                                nullptr, d_gate, d_gfirst, d_grows, w.partials.p, x, x_stride, input_rows,
+                                nullptr, d_up, routes);
+                            return;
+                        }
+                    }
                     rdna_native::gemv_grouped<F, R, true, false, KB, Band8, true><<<grid_gu, 256, smem_gu, st>>>(
                         nullptr, d_gate, d_gfirst, d_grows, w.partials.p, x, x_stride, input_rows,
                         nullptr, d_up, routes);
@@ -2944,6 +3031,13 @@ uint16_t* moe_run_experts_grouped_dev(const Exl3Mat* d_gate, const Exl3Mat* d_up
                     constexpr int R = decltype(r_tag)::value;
                     constexpr bool F = decltype(f_tag)::value;
                     constexpr int KB = decltype(kb_tag)::value;
+                    if constexpr (F && KB == 2 && !Band8) {
+                        if (k25_unpack_enabled()) {
+                            rdna_native::gemv_grouped<F, R, false, false, KB, Band8, false, true><<<grid_d, 256, smem_d, st>>>(
+                                d_xh, d_down, d_gfirst, d_grows, w.partials.p);
+                            return;
+                        }
+                    }
                     rdna_native::gemv_grouped<F, R, false, false, KB, Band8><<<grid_d, 256, smem_d, st>>>(
                         d_xh, d_down, d_gfirst, d_grows, w.partials.p);
                 };

@@ -1,0 +1,84 @@
+run,steps,phase,ms_per_step,ms_per_output
+graph0,256,HC mix,3.405203,3.405203
+graph0,256,GDN,6.041794,6.041794
+graph0,256,router,0.821806,0.821806
+graph0,256,shared phase,4.177281,4.177281
+graph0,256,expert wait,2.840476,2.840476
+graph0,256,combine + write,0.435184,0.435184
+graph0,256,GDN / input quant + QKV,1.992068,1.992068
+graph0,256,"GDN / conv, norms and gates",0.677122,0.677122
+graph0,256,GDN / recurrent step + Z + norm,1.637924,1.637924
+graph0,256,GDN / out projection,1.352084,1.352084
+graph0,256,QSA,2.360143,2.360143
+graph0,256,span,20.824182,20.824182
+graph0,256,interstage gaps,0.742295,0.742295
+graph6,59,HC mix,5.823957,1.342240
+graph6,59,GDN,6.105630,1.407157
+graph6,59,router,0.969327,0.223400
+graph6,59,shared phase,3.801214,0.876061
+graph6,59,expert wait,15.656086,3.608239
+graph6,59,combine + write,0.272727,0.062855
+graph6,59,GDN / input quant + QKV,3.353497,0.772876
+graph6,59,"GDN / conv, norms and gates",0.583213,0.134412
+graph6,59,GDN / recurrent step + Z + norm,0.851892,0.196334
+graph6,59,GDN / out projection,1.317028,0.303534
+graph6,59,QSA,3.159473,0.728160
+graph6,59,QSA / KV + index append,1.525359,0.351547
+graph6,59,QSA / query and index selection,0.502997,0.115925
+graph6,59,"QSA / attention, gate, output",1.131117,0.260687
+graph6,59,head incl mixer,1.515875,0.349362
+graph6,59,argmax + checks,0.077495,0.017860
+graph6,59,span,37.513974,8.645799
+graph6,59,interstage gaps,0.132191,0.030466
+matched,53,HC mix,5.823888,1.205727
+matched,53,GDN,6.108872,1.264727
+matched,53,router,0.965082,0.199802
+matched,53,shared phase,3.970379,0.821992
+matched,53,expert wait,14.973572,3.099997
+matched,53,combine + write,0.275025,0.056939
+matched,53,GDN / input quant + QKV,3.356291,0.694857
+matched,53,"GDN / conv, norms and gates",0.582610,0.120618
+matched,53,GDN / recurrent step + Z + norm,0.852250,0.176442
+matched,53,GDN / out projection,1.317721,0.272809
+matched,53,QSA,3.153033,0.652776
+matched,53,QSA / KV + index append,1.520285,0.314747
+matched,53,QSA / query and index selection,0.502343,0.104001
+matched,53,"QSA / attention, gate, output",1.130405,0.234029
+matched,53,head incl mixer,1.513419,0.313325
+matched,53,argmax + checks,0.077400,0.016024
+matched,53,span,36.992762,7.658658
+matched,53,interstage gaps,0.132092,0.027347
+subset,53,HC mix,5.861435,1.213500
+subset,53,GDN,6.089032,1.260620
+subset,53,router,0.962755,0.199320
+subset,53,shared phase,3.997066,0.827518
+subset,53,expert wait,14.873832,3.079348
+subset,53,combine + write,0.274997,0.056933
+subset,53,GDN / input quant + QKV,3.343122,0.692131
+subset,53,"GDN / conv, norms and gates",0.580684,0.120220
+subset,53,GDN / recurrent step + Z + norm,0.849909,0.175958
+subset,53,GDN / out projection,1.315318,0.272312
+subset,53,QSA,3.152266,0.652618
+subset,53,QSA / KV + index append,1.522469,0.315199
+subset,53,QSA / query and index selection,0.502322,0.103996
+subset,53,"QSA / attention, gate, output",1.127475,0.233423
+subset,53,head incl mixer,1.512928,0.313223
+subset,53,argmax + checks,0.077482,0.016041
+subset,53,span,36.933421,7.646372
+subset,53,interstage gaps,0.131628,0.027251
+drafter,52,"metadata, RoPE, context projection and KV",0.500445,0.101653
+drafter,52,embedding and input norm,0.015880,0.003226
+drafter,52,attention layers,0.840860,0.170800
+drafter,52,feed-forward layers,0.932290,0.189371
+drafter,52,selector projection,0.022470,0.004564
+drafter,52,Q8 vocabulary projection,1.181549,0.240002
+drafter,52,top-k and selection,0.075603,0.015357
+drafter,52,total,3.569098,0.724973
+short drafter,52,"metadata, RoPE, context projection and KV",0.501700,0.101908
+short drafter,52,embedding and input norm,0.015845,0.003219
+short drafter,52,attention layers,0.840708,0.170769
+short drafter,52,feed-forward layers,0.932798,0.189475
+short drafter,52,selector projection,0.022491,0.004568
+short drafter,52,Q8 vocabulary projection,0.474832,0.096450
+short drafter,52,top-k and selection,0.067702,0.013752
+short drafter,52,total,2.856076,0.580140

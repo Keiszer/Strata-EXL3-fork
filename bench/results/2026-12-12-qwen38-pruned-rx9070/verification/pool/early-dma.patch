@@ -1,0 +1,81 @@
+--- a/src/kernels/cuda/exl3_experts.cu
++++ b/src/kernels/cuda/exl3_experts.cu
+@@ -803,6 +803,7 @@
+     // per-layer calls and print after the range's last layer, like that line).  Unset = the
+     // default path does no extra work.
+     bool prof = false;
++    int early_dma = 0;
+ 
+     // Primary device window diagnostics. The stream has one host owner. Keep
+     // bounded storage and defer all formatting and writes until teardown.
+@@ -1459,7 +1460,7 @@
+ #endif
+     }
+ 
+-    void stage_parallel(bool host_decode = false) {
++    void stage_parallel(bool host_decode = false, size_t submitted = 0) {
+         struct HostSpan {
+             Exl3ExpertStream::CacheStats* stats;
+             std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+@@ -1498,7 +1499,8 @@
+             // Every preceding wave joined all participating workers. No new generation is
+             // published here, so stage[0..N-1] and work_stream are exclusively ours (zero CV wake / mutex contention).
+             if (all_direct) {
+-                for (const Job& j : jobs) {
++                for (size_t i = submitted; i < jobs.size(); ++i) {
++                    const Job& j = jobs[i];
+                     if (j.wait != nullptr && !staged(cudaStreamWaitEvent(work_stream, j.wait, 0))) break;
+                     if (!staged(cudaMemcpyAsync(j.dst, j.src, j.bytes, cudaMemcpyHostToDevice, work_stream))) break;
+                 }
+@@ -1728,6 +1730,8 @@
+         if (const char* m = std::getenv("STRATA_EXL3_RECON_BATCH_MAX"); m && m[0])
+             impl_->recon_batch_max = std::max(2, std::min(16, std::atoi(m)));
+     }
++    if (const char* v = std::getenv("STRATA_EXL3_EARLY_DMA"))
++        impl_->early_dma = std::clamp(std::atoi(v), 0, 64);
+     impl_->overlap_stage = strata::core::exl3_flag("STRATA_EXL3_OVERLAP", nullptr, true);
+     if (const char* v = std::getenv("STRATA_EXL3_SMALL_M"); v && v[0] && v[0] != '0')
+         impl_->small_m = true;   // opt-in: grouped small-M FFN on the HOST-IO decode windows whose
+@@ -4562,6 +4566,24 @@
+                 overlap_arm = nh > 0 && nh < total_routes;
+             }
+             if (want_split && !overlap_arm) ++impl_->ov_fallbacks;
++            // Only direct arena jobs with pinned hit slots. Start a bounded prefix
++            // on the existing upload stream while the host builds the hit plan.
++            // The original stage_done event still gates every miss kernel.
++            size_t submitted = 0;
++            if (impl_->early_dma && primary_window && overlap_arm && impl_->stage_inline > 0 &&
++                std::all_of(impl_->jobs.begin(), impl_->jobs.end(), [](const auto& j) { return j.fd == -3; })) {
++                const auto begin = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
++                submitted = std::min(impl_->jobs.size(), (size_t) impl_->early_dma);
++                if (timing) (void) cudaEventRecord(impl_->profile[0], impl_->work_stream);
++                for (size_t i = 0; i < submitted; ++i) {
++                    const auto& j = impl_->jobs[i];
++                    if ((j.wait && cudaStreamWaitEvent(impl_->work_stream, j.wait, 0) != cudaSuccess) ||
++                        cudaMemcpyAsync(j.dst, j.src, j.bytes, cudaMemcpyHostToDevice, impl_->work_stream) != cudaSuccess)
++                        throw std::runtime_error("exl3: early direct DMA failed");
++                }
++                if (prof) impl_->prof_join_ms += std::chrono::duration<double, std::milli>(
++                    std::chrono::steady_clock::now() - begin).count();
++            }
+             // STRATA_EXL3_SMALL_M: per-pass group tables for the grouped entry, for the split wave
+             // below.  The split is per GROUP (a group's rows all belong to one pass), so each
+             // pass's routes are a run of whole groups - exactly the contiguous-slice contract the
+@@ -4615,7 +4637,7 @@
+             }
+             if (timing) {
+                 for (const auto& job : impl_->jobs) impl_->upload_bytes += job.bytes;
+-                (void) cudaEventRecord(impl_->profile[0], impl_->work_stream);
++                if (!submitted) (void) cudaEventRecord(impl_->profile[0], impl_->work_stream);
+                 if (pipeline) (void) cudaEventRecord(impl_->pipe_ev[wave * 4 + 0], impl_->work_stream);
+             }
+             if (overlap_arm) {
+@@ -4686,7 +4708,7 @@
+             } else {
+                 const auto prof_t3 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                 if (impl_->small_m_trace) std::fprintf(stderr, "smtrace stage-join begin\n");
+-                impl_->stage_parallel(!device_io || p2p_async || primary_window);
++                impl_->stage_parallel(!device_io || p2p_async || primary_window, submitted);
+                 if (impl_->small_m_trace) std::fprintf(stderr, "smtrace stage-join done\n");
+                 if (prof) impl_->prof_join_ms += std::chrono::duration<double, std::milli>(
+                     std::chrono::steady_clock::now() - prof_t3).count();

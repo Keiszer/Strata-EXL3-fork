@@ -382,7 +382,7 @@ def parser():
                    help="disable MTP speculative decoding even when bundled mtp.* weights or --mtp-dir exist")
     p.add_argument("--draft", choices=("mtp", "dflash2"), default="mtp",
                    help="drafter for the Qwen target: mtp (needs --mtp-dir or bundled mtp.* weights; default) "
-                        "or dflash2 (the compressed-EXL3 DFlash2 drafter, needs --dflash2-dir)")
+                        "or dflash2 (the EXL3 or RDNA4 MXFP4 drafter, needs --dflash2-dir)")
     p.add_argument("--dflash2-dir", default=os.environ.get("STRATA_EXL3_DFLASH2_DIR"),
                    help="the DFlash2 drafter's model directory (config.json + model.safetensors)")
     p.add_argument("--spec", type=int, default=None,

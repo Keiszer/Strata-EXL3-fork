@@ -1,0 +1,4 @@
+a115b291010b167d9a9652fa2608fea38df415ce7de4d17113d2096ce539b17f  ../models/qwen38-flash-next-coder-pruned-dense-q8_0.safetensors
+d3a0e92e3dab667c8715cb351e81ffa43e60b3d3bc69325f1268a96f0c7d40e0  build-hip/strata
+4f9b376769e4cbf34f6b9afe9366bc08319042d2eb313823cf73fff1d63d60a0  examples/qwen38-pruned-pinned.sh
+e4d3c40cb515204c53b423016f8a0ed67b4df321e67a222f56008a2c018c1cc5  tools/qwen38_dense_q8.py

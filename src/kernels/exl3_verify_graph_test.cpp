@@ -1,5 +1,6 @@
 // Real-model graph seam: dynamic residency, replay, all-hit no-host progress and miss-slot safety.
 #include "strata/kernels/exl3_experts.hpp"
+#include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -32,6 +33,60 @@ template <class T> struct Mapped {
     }
     ~Mapped() { if (h) (void) cudaFreeHost(h); }
 };
+
+#if defined(STRATA_USE_HIP)
+// Keep the K split fixed so changing the hit/miss partition cannot change
+// accumulation order. Compare a moving slot budget with an independent cache.
+bool device_window(const char* model) {
+    constexpr int n = 2560, k = 10, layers = 3, slots = 96;
+    Exl3ExpertStream host(model, n, layers, slots, nullptr, 0, 0);
+    Exl3ExpertStream gpu(model, n, layers, slots, nullptr, 0, 0);
+    if (!gpu.enable_layer_balance(k) || gpu.loan_available()) return false;
+    const auto bytes = gpu.bytes();
+    std::vector<float> x(8 * n), expected(8 * k * n), actual(expected.size() + 2);
+    std::vector<int32_t> ids(8 * k);
+    Device<float> dx(x.size()), dy(actual.size());
+    Device<int32_t> routes(ids.size());
+    Mapped<int32_t> published(ids.size() + 1);
+    Mapped<uint32_t> seq(1);
+    int peak = 0;
+    for (int step = 0; step < 48; ++step) {
+        const int t = 1 + step % 8;
+        for (size_t i = 0; i < x.size(); ++i) x[i] = .15f * std::sin(.017f * i + step);
+        check(cudaMemcpy(dx.p, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice));
+        for (int l = 0; l < layers; ++l) {
+            // Reverse the hot and cold layers halfway through. Repeats cover
+            // all-hit calls, overlapping hit/miss passes and non-identity maps.
+            const int band = step < 24 ? l : layers - 1 - l;
+            const int range = band == 0 ? 40 : band == 1 ? 100 : 200;
+            for (int r = 0; r < t * k; ++r) ids[r] = (r * 17 + step * 19) % range;
+            const uint32_t ring = (uint32_t) l + 1;
+            published.h[t * k] = -1;
+            check(cudaMemcpy(routes.p, ids.data(), t * k * sizeof(int32_t), cudaMemcpyHostToDevice));
+            strata::kernels::doorbell_publish_ids(routes.p, t * k, published.d, seq.d, ring, nullptr);
+            check(cudaStreamSynchronize(nullptr));
+            if (*seq.h != ring || published.h[t * k] != -1 ||
+                !std::equal(ids.begin(), ids.begin() + t * k, published.h))
+                throw std::runtime_error("device window route publication failed");
+            std::fill(actual.begin(), actual.end(), 12345.f);
+            check(cudaMemcpy(dy.p, actual.data(), actual.size() * sizeof(float), cudaMemcpyHostToDevice));
+            if (!host.run_multi(l, x.data(), ids.data(), t, k, expected.data(), nullptr) ||
+                !gpu.run_window_device(l, dx.p, published.h, t, k, dy.p + 1))
+                throw std::runtime_error("device window dispatch failed");
+            check(cudaMemcpy(actual.data(), dy.p, actual.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            if (actual.front() != 12345.f || actual[1 + t * k * n] != 12345.f ||
+                std::memcmp(actual.data() + 1, expected.data(), (size_t)t * k * n * sizeof(float)) != 0) {
+                std::fprintf(stderr, "device window mismatch at step %d layer %d\n", step, l);
+                return false;
+            }
+            peak = std::max(peak, (int)gpu.cache_lru_order(l).size());
+        }
+        if (!gpu.loan_dense_invariant() || gpu.bytes() != bytes) return false;
+    }
+    std::printf("device window 144 calls, peak layer residency %d, original %d\n", peak, slots);
+    return peak > slots;
+}
+#endif
 
 bool exercise(const char* model, int slots) {
     constexpr int n = 2560, k = 10, max_t = 8, max_routes = max_t * k;
@@ -142,10 +197,16 @@ bool exercise(const char* model, int slots) {
 } // namespace
 
 int main(int argc, char** argv) {
-    const char* model = argc > 1 ? argv[1] : std::getenv("STRATA_EXL3_TEST_MODEL");
+    const bool window = argc > 1 && std::strcmp(argv[1], "--device-window") == 0;
+    const char* model = argc > 1 && !window ? argv[1] : std::getenv("STRATA_EXL3_TEST_MODEL");
     int devices = 0;
     if (!model || cudaGetDeviceCount(&devices) != cudaSuccess || devices < 1) return 77;
     try {
+#if defined(STRATA_USE_HIP)
+        if (window) return device_window(model) ? 0 : 1;
+#else
+        if (window) return 77;
+#endif
         const bool normal = exercise(model, 80);
         const bool small = exercise(model, 2); // too-small active cache: host waves, no graph hits
         return normal && small ? 0 : 1;

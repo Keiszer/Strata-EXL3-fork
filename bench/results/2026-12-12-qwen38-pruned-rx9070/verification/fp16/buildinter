@@ -1,0 +1,4 @@
+set -e
+source ~/strata-exl3-env.sh
+sdk=$(sed -n 's/^CMAKE_HIP_COMPILER_ROCM_ROOT:[^=]*=//p' ../../CMakeCache.txt)
+"$sdk/llvm/bin/clang++" -std=c++17 -O3 -ffast-math --offload-arch=gfx1201 --rocm-path="$sdk" --rocm-device-lib-path="$sdk/lib/llvm/amdgcn/bitcode" -I"$sdk/include" -I../../../include -DSTRATA_HIP_ARCHS='"gfx1201"' inter.hip ../../libstrata_kernels.a -L"$sdk/lib" -lamdhip64 -o inter

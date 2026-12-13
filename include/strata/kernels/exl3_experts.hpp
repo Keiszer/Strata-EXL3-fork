@@ -187,6 +187,10 @@ public:
     bool run_multi_complement_device(int layer, const float* x_device, const int32_t* ids,
                                      int tokens, int k, float* out_device, void* stream,
                                      const uint8_t* cpu_skip = nullptr);
+    // Primary-only verifier. This completes all output writes on the expert
+    // stream before the caller releases the graph's per-layer wait.
+    bool run_window_device(int layer, const float* x_device, const int32_t* ids,
+                           int tokens, int k, float* out_device);
     /// Async device-resident complement for P2P verify windows: stages FP16 activations from coherent
     /// `x16_uncached`, runs hit/miss overlap + RDNA grouped SMALL_M in VRAM, scatters FP16 rows into
     /// coherent `parts16_uncached`, and signals `prim_done_uncached` (plus `empty_peer_done_uncached`
@@ -316,6 +320,8 @@ public:
     struct CacheStats { uint64_t staged_experts = 0, staged_bytes = 0; double stage_host_ms = 0; };
     CacheStats cache_stats() const; // diagnostic counters, enabled by STRATA_EXL3_CACHE_STATS=1
     std::vector<int32_t> cache_lru_order(int layer) const; // diagnostic: oldest first, drained stream
+    // Before decode only. Requires a sole GPU owner and no arena lending.
+    bool enable_layer_balance(int k);
     int slots_per_layer() const;
     /// the host cache's slots per layer and its bytes (0 when it is off)
     int ram_slots_per_layer() const;

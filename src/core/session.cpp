@@ -852,6 +852,10 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
                            const TokenHits* hits) {
     if (hits != nullptr && !hits->on()) { err = "session_capture_token: incomplete hit configuration"; return false; }
     if (tg.captured) return true;
+    if (tg.device_pool && (hits || !tg.device_pool.user)) {
+        err = "session_capture_token: device experts need an exclusive provider";
+        return false;
+    }
     if (s.db == nullptr || s.db->d_flag == nullptr || s.db->d_seq == nullptr) {
         err = "session_capture_token: the doorbell has no flag";
         return false;
@@ -874,12 +878,14 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
     }
     int64_t qsa_index = 0;
     bool ok = true;
+    Doorbell graph_db = *s.db;
+    graph_db.ids_only = bool(tg.device_pool);
     for (int64_t l = 0; l < g.n_layers && ok; ++l) {
         gdn_point_at(g, l, s);
         const bool qsa = is_qsa_layer(g, l);
         QsaState& qst = qsa ? s.qsa_states[qsa_index] : s.qsa_states[0];
         err.clear();
-        ok = block_layer_pre(tables, g, l, 0, 0, s.gdn, qst, s.qsa_bufs, s.moe, s.k, s.block, (void*) cs, err, s.db,
+        ok = block_layer_pre(tables, g, l, 0, 0, s.gdn, qst, s.qsa_bufs, s.moe, s.k, s.block, (void*) cs, err, &graph_db,
                              s.ple.ready() ? &s.ple : nullptr);
         if (!ok) { err = "session_capture_token: pre layer " + std::to_string(l) + ": " + err; break; }
         if (hits != nullptr) {
@@ -893,7 +899,8 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
         }
         strata::kernels::doorbell_wait(s.db->d_flag, s.db->d_seq, (void*) cs);
         // A kernel, not a memcpy node: a copy-engine node splits the WDDM submission (measured 67 flushes/token).
-        strata::kernels::copy_from_mapped(parts_dev, y_dev, (int64_t) (parts_bytes / sizeof(float)), (void*) cs);
+        if (!tg.device_pool)
+            strata::kernels::copy_from_mapped(parts_dev, y_dev, (int64_t) (parts_bytes / sizeof(float)), (void*) cs);
         if (hits != nullptr)
             strata::kernels::moe_hit_add(parts_dev, hits->hit_out, hits->d_dst, hits->d_count, s.k, g.n_embd, (void*) cs);
         ok = block_layer_post(tables, g, l, s.k, s.moe, s.block, parts_dev, (void*) cs, err);
@@ -917,6 +924,7 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
     tg.captured = true;
     tg.n_layers = g.n_layers;
     tg.y_src = y_miss_host;
+    tg.device_parts = parts_dev;
     tg.parts_bytes = parts_bytes;
     return true;
 }
@@ -938,6 +946,7 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
     }();
     volatile uint32_t* const seq = s.db->h_seq;
     volatile uint32_t* const flag = s.db->h_flag;
+    int failed_layer = -1;
     using Clock = std::chrono::steady_clock;
     for (int64_t l = 0; l < g.n_layers; ++l) {
         const uint32_t want = (uint32_t) (l + 1);
@@ -967,7 +976,13 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
         }
         const auto t1 = Clock::now();
         progress_at("token: the CPU experts of layer", l);
-        if (pool != nullptr) pool(user, s.db->h_x_f, s.db->h_ids, s.db->h_weights, g.n_embd, s.k, y_miss_host);
+        if (tg.device_pool) {
+            // On failure keep acknowledging each exact sequence number until
+            // the graph drains. The caller discards the token and stops.
+            if (failed_layer < 0 && !tg.device_pool.run(tg.device_pool.user, (int) l, s.block.mixed,
+                                                        s.db->h_ids, 1, (int) s.k, tg.device_parts))
+                failed_layer = (int) l;
+        } else if (pool != nullptr) pool(user, s.db->h_x_f, s.db->h_ids, s.db->h_weights, g.n_embd, s.k, y_miss_host);
         std::atomic_thread_fence(std::memory_order_seq_cst);
         _mm_sfence();
         *flag = want;
@@ -978,6 +993,10 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
     progress_at("token: waiting for the GPU to finish the token");
     const cudaError_t se = cudaStreamSynchronize(cs);
     if (se != cudaSuccess) { err = std::string("session_run_token: ") + cudaGetErrorString(se); return false; }
+    if (failed_layer >= 0) {
+        err = "session_run_token: device expert pool failed at layer " + std::to_string(failed_layer);
+        return false;
+    }
     progress_at("decode");
     progress_beat();
     return true;

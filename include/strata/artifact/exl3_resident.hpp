@@ -2,6 +2,7 @@
 #include "strata/artifact/exl3_model.hpp"
 #include <array>
 #include <functional>
+#include <memory>
 #include <vector>
 
 namespace strata {
@@ -71,6 +72,9 @@ public:
         int load_threads = 1;
         bool fast_coalesced_load = false;
         std::function<void(size_t, size_t)> progress;
+        // Optional single DMA-safe host allocation for an immutable full arena.
+        // Its owner releases it, bypassing mmap and per-chunk registration.
+        std::function<std::shared_ptr<uint8_t>(size_t)> allocate_pinned;
     };
     static std::shared_ptr<Exl3ResidentBacking> create(
         const std::string& model_dir, const std::vector<Group>& groups,

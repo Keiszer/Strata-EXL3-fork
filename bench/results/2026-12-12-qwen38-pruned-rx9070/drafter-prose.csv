@@ -1,0 +1,5 @@
+task,format,trial,tokens,decode_ms,tokens_s,rounds,accepted,offered,accepted_pct,output_per_round,drafter_MiB,slots_per_layer,min_pre_capture_free_MiB,follow_diffs,ple_reads,ttft_ms
+essay,mxfp4,1,512,7084.2,72.27,267,244,376,64.89,1.914,599,110,584,,15376,1513.3
+essay,mxfp4,2,512,7275.9,70.37,275,236,401,58.85,1.858,599,110,584,,15904,1506.4
+fiction,mxfp4,1,512,6716.9,76.23,252,259,357,72.55,2.028,599,110,584,,14864,1585.6
+fiction,mxfp4,2,512,6788.6,75.42,250,262,390,67.18,2.044,599,110,584,,15360,1564.7

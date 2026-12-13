@@ -5,6 +5,7 @@
 #include "strata/core/expert_frequency.hpp"
 #include "strata/core/exl3_band8_permute.hpp"
 #include "strata/kernels/exl3_route_plan.hpp"
+#include "strata/kernels/exl3_layer_balance.hpp"
 #include "strata/kernels/exl3_arena_layout.hpp"
 #include "strata/kernels/cpu/f16_convert.hpp"
 #include "strata/platform/aux_cpus.hpp"
@@ -493,6 +494,28 @@ struct Exl3ExpertStream::Impl {
     };
     std::vector<Layer> layers;         // cache > 0: resident slots per layer across tokens
     int min_layer_cap = 0;
+    std::unique_ptr<Exl3LayerBalance> balance;
+    bool balance_frequency = false;
+    int balance_floor = 0;
+    long long moves = 0;
+    void observe_routes(int layer, const int32_t* ids, int tokens, int k) {
+        if (balance->due(layer)) {
+            Exl3LayerBalance::Counts caps{};
+            for (int l = 0; l < n_layers; ++l) caps[l] = layers[l].cap;
+            const auto target = balance->targets(n_layers, cache, balance_floor, max_layer_experts, caps);
+            int dst = 0;
+            for (int src = 0; src < n_layers; ++src) {
+                while (layers[src].cap > target[src]) {
+                    while (dst < n_layers && layers[dst].cap >= target[dst]) ++dst;
+                    if (dst == n_layers) throw std::logic_error("exl3: unbalanced slot budget");
+                    Exl3LayerBalance::transfer(layers[src], layers[dst]);
+                    ++moves;
+                }
+            }
+            min_layer_cap = *std::min_element(target.begin(), target.begin() + n_layers);
+        }
+        balance->observe(layer, ids, tokens, k);
+    }
     int layer_active(int l) const {
         if (l < 0 || l >= (int) layers.size()) return active;
         const int c = layers[(size_t) l].cap;
@@ -552,7 +575,7 @@ struct Exl3ExpertStream::Impl {
     // they must be real for its bypass test - an all-zero array can never be colder than a miss)
     std::array<float, 512> slot_scores(const Layer& layer) const {
         std::array<float, 512> score{};
-        if (frequency_policy || batch_cold_scratch)
+        if (frequency_policy || batch_cold_scratch || balance_frequency)
             for (const auto& entry : layer.at) score[entry.second] = layer.frequency.count[entry.first];
         return score;
     }
@@ -780,6 +803,33 @@ struct Exl3ExpertStream::Impl {
     // per-layer calls and print after the range's last layer, like that line).  Unset = the
     // default path does no extra work.
     bool prof = false;
+
+    // Primary device window diagnostics. The stream has one host owner. Keep
+    // bounded storage and defer all formatting and writes until teardown.
+    struct LayerSample {
+        int layer, rows, waves, jobs, splits;
+        long long hits, misses, bytes, moves;
+        unsigned long long route_hash;
+        double plan_us, prep_us, stage_us, sync_us, wall_us;
+    };
+    std::vector<LayerSample> samples;
+    size_t sampled = 0;
+    std::FILE* sample_file = nullptr;
+    void write_samples() {
+        if (!sample_file) return;
+        std::fprintf(sample_file, "layer,rows,waves,jobs,splits,hits,misses,bytes,moves,route_hash,"
+                                  "plan_us,prep_us,stage_us,sync_us,wall_us\n");
+        for (size_t i = 0; i < std::min(sampled, samples.size()); ++i) {
+            const auto& r = samples[i];
+            std::fprintf(sample_file, "%d,%d,%d,%d,%d,%lld,%lld,%lld,%lld,%016llx,%.3f,%.3f,%.3f,%.3f,%.3f\n",
+                         r.layer, r.rows, r.waves, r.jobs, r.splits, r.hits, r.misses, r.bytes, r.moves,
+                         r.route_hash, r.plan_us, r.prep_us, r.stage_us, r.sync_us, r.wall_us);
+        }
+        if (sampled > samples.size())
+            std::fprintf(stderr, "exl3: pool trace dropped %zu records\n", sampled - samples.size());
+        const bool failed = std::ferror(sample_file) != 0;
+        if (std::fclose(sample_file) != 0 || failed) std::fprintf(stderr, "exl3: pool trace write failed\n");
+    }
     long long prof_routes = 0, prof_groups = 0;
     long long prof_row_hist[8] = {};   // per-group route rows: 1,2,3,4,5,6-8,9-15,>=16
     long long prof_arm_routes[5] = {}; // routes dispatched: 0 = indexed GEMV, 1 = group (wmma|gemm),
@@ -1511,6 +1561,13 @@ struct Exl3ExpertStream::Impl {
     }
 
     ~Impl() {
+        write_samples();
+        if (balance) {
+            int peak = 0;
+            for (const Layer& l : layers) peak = std::max(peak, l.cap);
+            std::fprintf(stderr, "exl3 layer balance: %lld slot moves, final range %d..%d, total %d slots\n",
+                         moves, min_layer_cap, peak, cache * n_layers);
+        }
         if (inline_waves)
             std::fprintf(stderr, "exl3 inline stage: cap=%d, %lld host-decode waves / %lld jobs bypassed worker wake/join\n",
                          stage_inline, inline_waves, inline_jobs);
@@ -1600,6 +1657,11 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
         throw std::invalid_argument("exl3: invalid expert stream geometry");
     auto pending = std::make_unique<Impl>();
     impl_ = pending.get();
+    if (const char* path = std::getenv("STRATA_EXL3_POOL_TRACE"); path && *path) {
+        impl_->samples.resize(65536);
+        impl_->sample_file = std::fopen(path, "wx");
+        if (!impl_->sample_file) throw std::runtime_error("exl3: pool trace requires a new writable file");
+    }
     impl_->cache_statistics = strata::core::exl3_flag("STRATA_EXL3_CACHE_STATS", nullptr, false);
     impl_->smart_hybrid = strata::core::exl3_flag("STRATA_EXL3_SMART_HYBRID", nullptr, true);
     impl_->cold_adapt = strata::core::exl3_flag("STRATA_EXL3_COLD_ADAPT", nullptr, false);
@@ -2286,6 +2348,45 @@ Exl3ExpertStream::~Exl3ExpertStream() {
     delete impl_;
 }
 
+bool Exl3ExpertStream::enable_layer_balance(int k) {
+    auto& im = *impl_;
+    if (k < 1 || k > im.max_k || im.max_layer_experts > Exl3LayerBalance::max_experts) return false;
+    const int floor = std::max(im.max_k, 8 * k);
+    if (!im.arena || im.auto_loan_sizing || im.loan.ranks || im.layer_lo != 0 || im.layer_hi != im.n_layers ||
+        im.cache <= floor || im.cache >= im.max_layer_experts || im.own_table || im.frequency_policy ||
+        im.batch_cold_scratch || im.verify_graph || im.ar_graph || im.balance) return false;
+    // These planes can trade owners only when all nine capacities match.
+    const auto same = [](const Impl::Slot& a, const Impl::Slot& b) {
+        return a.trb == b.trb && a.suhb == b.suhb && a.svhb == b.svhb;
+    };
+    const auto& first = im.layers.front();
+    for (const auto& l : im.layers) {
+        if (l.cap != im.cache || !same(l.g.front(), first.g.front()) || !same(l.u.front(), first.u.front()) ||
+            !same(l.d.front(), first.d.front())) return false;
+    }
+    // Never reallocate vectors when transferring slots inside a verifier callback.
+    const size_t n = (size_t) im.max_layer_experts;
+    for (auto& l : im.layers) {
+        l.g.reserve(n); l.u.reserve(n); l.d.reserve(n);
+        l.gm.reserve(n); l.um.reserve(n); l.dm.reserve(n);
+        l.tick.reserve(n);
+        if (im.pipe_stage) l.used.reserve(n);
+    }
+    im.balance_floor = floor;
+    im.balance_frequency = strata::core::exl3_flag("STRATA_EXL3_BALANCE_WINDOW", nullptr, false);
+    if (im.balance_frequency) {
+        const char* decay = std::getenv("STRATA_EXL3_CACHE_DECAY");
+        char* end = nullptr;
+        im.frequency_decay = decay ? std::strtof(decay, &end) : 0.90f;
+        if ((decay && (end == decay || *end)) || !(im.frequency_decay >= 0.f && im.frequency_decay <= 1.f))
+            throw std::invalid_argument("exl3: invalid CACHE_DECAY for window frequency");
+        std::fprintf(stderr, "exl3: balance every 24 rows, window frequency decay=%g, LRU tie-break\n",
+                     im.frequency_decay);
+    }
+    im.balance = std::make_unique<Exl3LayerBalance>(im.balance_frequency);
+    return true;
+}
+
 int Exl3ExpertStream::slots_per_layer() const { return impl_->cache; }
 int Exl3ExpertStream::ram_slots_per_layer() const { return impl_->ram_slots; }
 size_t Exl3ExpertStream::ram_bytes() const { return impl_->ram.size(); }
@@ -2296,7 +2397,7 @@ size_t Exl3ExpertStream::ram_bytes() const { return impl_->ram.size(); }
 // rejects the request with no state change - a failed sync means the context is unusable, and no
 // loan is opened on top of it (nor any recovery claimed for it).
 
-bool Exl3ExpertStream::loan_available() const { return impl_->arena != nullptr && impl_->cache > 0; }
+bool Exl3ExpertStream::loan_available() const { return impl_->arena != nullptr && impl_->cache > 0 && !impl_->balance; }
 bool Exl3ExpertStream::auto_sized_for_loan() const { return impl_->auto_loan_sizing; }
 size_t Exl3ExpertStream::loan_rank_bytes() const { return loan_available() ? impl_->arena_rank_bytes : 0; }
 int Exl3ExpertStream::loan_max_ranks() const { return loan_available() ? impl_->cache - 1 : 0; }
@@ -3334,6 +3435,14 @@ bool Exl3ExpertStream::run_single_impl(int layer, const float* x_f32, const int*
     if (cpu_rows != nullptr && !impl_->cpu_tier) cpu_rows = nullptr;
     if (cpu_rows != nullptr) std::memset(cpu_rows, 0, (size_t) k);
     for (int i = 0; i < k; ++i) if (ids[i] < 0 || ids[i] >= 512) return false;
+#if defined(STRATA_USE_HIP)
+    // Reuse the window's pinned plan, fused gate/up and SwiGLU + down input
+    // transform for singleton expert groups. Native dot2 changes rounding.
+    static const bool grouped_decode = strata::core::exl3_flag("STRATA_EXL3_GROUPED_DECODE", nullptr, false);
+    if (grouped_decode && !device_io && !cpu_rows && !impl_->own_table && !impl_->verify_graph &&
+        impl_->primary_pack && impl_->singleton_grouped && impl_->primary_multirow)
+        return run_multi(layer, x_f32, ids, 1, k, out, stream);
+#endif
     for (int i = 0; i < k; ++i)
         for (int j = 0; j < i; ++j)
             if (ids[i] == ids[j]) return device_io ? false : run_multi(layer, x_f32, ids, 1, k, out, stream, cpu_rows);
@@ -3345,6 +3454,7 @@ bool Exl3ExpertStream::run_single_impl(int layer, const float* x_f32, const int*
         ~RestoreDevice() { (void) cudaSetDevice(previous); }
     } restore{previous};
     try {
+    if (impl_->balance && !device_io) impl_->observe_routes(layer, ids, 1, k);
     if (stream == nullptr) stream = (void*) impl_->compute_stream;
     cudaStream_t st = (cudaStream_t) stream;
     const long n = impl_->n_embd;
@@ -3767,6 +3877,14 @@ bool Exl3ExpertStream::window_complement_device_ready(int tokens, int k) const {
            tokens > 0 && k > 0 && (int64_t) tokens * k <= impl_->pinned_plan_capacity;
 }
 
+bool Exl3ExpertStream::run_window_device(int layer, const float* x_device, const int32_t* ids,
+                                         int tokens, int k, float* out_device) {
+    if (tokens > 8 || !window_complement_device_ready(tokens, k) || impl_->own_table ||
+        verify_graph_host_active()) return false;
+    return run_multi_impl(layer, x_device, ids, tokens, k, out_device, nullptr, true, nullptr,
+                          false, nullptr, true);
+}
+
 bool Exl3ExpertStream::run_multi_complement_device(int layer, const float* x_device, const int32_t* ids,
                                                    int tokens, int k, float* out_device, void* stream,
                                                    const uint8_t* cpu_skip) {
@@ -3792,6 +3910,9 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                                      uint16_t* p2p_parts16_out, uint32_t* p2p_prim_done,
                                      uint32_t p2p_gen, uint32_t* p2p_empty_peer_done) {
     if (tokens == 0) return true;
+    // Only the primary-only device window can share the host planner's overlap
+    // policy here. MiMo's device complement still uses its own scheduling.
+    const bool primary_window = window_device && !skip_owned;
     const bool io_ok = p2p_async ? (p2p_x16_in != nullptr && p2p_parts16_out != nullptr)
                                  : (x_f32 != nullptr && out != nullptr);
     if (tokens < 0 || k <= 0 || k > impl_->max_k || layer < impl_->layer_lo || layer >= impl_->layer_hi ||
@@ -3812,9 +3933,28 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
     const auto call_started = std::chrono::steady_clock::now();
     try {
         auto& plan = impl_->route_plan;
-        const bool prof = impl_->prof;
+        Impl::LayerSample* sample = nullptr;
+        if (primary_window && impl_->sample_file) {
+            const size_t i = impl_->sampled++;
+            if (i < impl_->samples.size()) {
+                sample = &impl_->samples[i];
+                sample->layer = layer;
+                sample->rows = tokens;
+                sample->hits = -impl_->hits;
+                sample->misses = -impl_->misses;
+                sample->moves = -impl_->moves;
+                sample->route_hash = 14695981039346656037ULL;
+                for (int r = 0; r < tokens * k; ++r)
+                    sample->route_hash = (sample->route_hash ^ (uint32_t) ids[r]) * 1099511628211ULL;
+                sample->plan_us = -1000 * impl_->prof_plan_ms;
+                sample->prep_us = -1000 * impl_->prof_prep_ms;
+                sample->stage_us = -1000 * impl_->prof_join_ms;
+            }
+        }
+        const bool prof = impl_->prof || sample;
         const auto prof_t0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         plan.build(ids, tokens, k, 512);
+        if (impl_->balance && (!device_io || primary_window)) impl_->observe_routes(layer, ids, tokens, k);
         if (cpu_skip) {
             // A fixed mask, not a second admission decision: the CPU job already
             // owns these destinations. Validate entire groups before any upload.
@@ -3906,9 +4046,14 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
         // increments in L1); without the flag the graph's window observes nothing, as before.
         const bool batch_cold = cache != nullptr && impl_->batch_cold_scratch;
         const bool batch_select = batch_cold && tokens > impl_->batch_cold_tokens;
-        const bool frequency_selection = batch_select ||
+        const bool window_frequency = cache && impl_->balance_frequency && (!device_io || primary_window);
+        const bool frequency_selection = window_frequency || batch_select ||
             (impl_->frequency_policy && (!device_io || impl_->frequency_prefill || window_device));
-        if (cache && batch_cold && !impl_->frequency_policy) {
+        if (window_frequency) {
+            // Each distinct expert costs one upload on a miss, regardless of
+            // how many draft rows use it. Scores belong to IDs, not movable slots.
+            cache->frequency.observe(plan.experts.data(), (int) plan.experts.size(), 1, impl_->frequency_decay);
+        } else if (cache && batch_cold && !impl_->frequency_policy) {
             // an armed stream keeps this count itself, with the per-window aging above (the
             // caller's observe_decode_window is told not to add its own, see batch_cold_armed)
             if (!device_io && impl_->pre_observed_layer == layer) impl_->pre_observed_layer = -1;
@@ -4167,8 +4312,15 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
         // The device-FFN barrier, shared by both arms; the sync itself is unconditional, the wait
         // bookkeeping only runs under STRATA_EXL3_TIME so an uninstrumented build does no extra work.
         const auto sync_compute = [&]() {
-            const auto started = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            const cudaError_t se = cudaStreamSynchronize(st);
+            const auto started = (timing || sample) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            cudaError_t se;
+            if (primary_window) {
+                while ((se = cudaStreamQuery(st)) == cudaErrorNotReady) STRATA_EXL3_PAUSE();
+            } else {
+                se = cudaStreamSynchronize(st);
+            }
+            if (sample) sample->sync_us += std::chrono::duration<double, std::micro>(
+                std::chrono::steady_clock::now() - started).count();
             if (timing) {
                 ++impl_->sync_count;
                 impl_->sync_ms += std::chrono::duration<double, std::milli>(
@@ -4239,7 +4391,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
             // Graph hits already run on a separate workspace/stream. Its host complement
             // contains misses only; a too-small/loaned cache's fallback uses the ordinary
             // single pass rather than nesting the older host hit/miss overlap scheduler.
-            const bool want_split = impl_->overlap_stage && (!device_io || p2p_async) && cache != nullptr &&
+            const bool want_split = impl_->overlap_stage && (!device_io || p2p_async || primary_window) && cache != nullptr &&
                                     !verify_graph_host_active();
             std::vector<uint8_t> group_hit(want_split ? end - first : 0, 0);
             Impl::Blocks* wave_blocks = cache != nullptr ? static_cast<Impl::Blocks*>(cache) : &impl_->scratch;
@@ -4500,6 +4652,12 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                 can_subpipe = (impl_->jobs[ji].fd == -3);
             bool sub_has_ev[Impl::kMaxStageSubs] = {};
             size_t next_wait_sub = 0;
+            if (sample) {
+                ++sample->waves;
+                sample->splits += overlap_arm;
+                sample->jobs += (int) impl_->jobs.size();
+                for (const auto& job : impl_->jobs) sample->bytes += job.bytes;
+            }
             if (can_subpipe) {
                 const auto prof_t3 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 size_t j_prev = 0;
@@ -4528,7 +4686,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
             } else {
                 const auto prof_t3 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 if (impl_->small_m_trace) std::fprintf(stderr, "smtrace stage-join begin\n");
-                impl_->stage_parallel(!device_io || p2p_async);
+                impl_->stage_parallel(!device_io || p2p_async || primary_window);
                 if (impl_->small_m_trace) std::fprintf(stderr, "smtrace stage-join done\n");
                 if (prof) impl_->prof_join_ms += std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - prof_t3).count();
@@ -4996,13 +5154,19 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                         if (prof) impl_->prof_arm_routes[0] += count;
                         indexed_entry(0,tile_g,tile_u,tile_d,count,tile_rows,host_tile_rows,batch.rows.p);
                     }
-                    if (device_io && !p2p_async)
+                    if (device_io && !p2p_async && !primary_window)
                         f16_to_f32_rows_kernel<<<(unsigned) ((elements + 255) / 256), 256, 0, st>>>(batch.rows.p, batch.output.p, elements);
                 }
                 if (timing && !wave_arm) (void) cudaEventRecord(impl_->profile[3], st);
                 if (device_io) {
                     const int* scatter_dest = batch.destinations.p + tile_off;
-                    if (window_device) {
+                    // The primary window always produces FP16 rows. Widen while
+                    // scattering, or write directly if this tile is already in
+                    // route order (common for single-token cache hits).
+                    bool direct = primary_window;
+                    for (int i = 0; direct && i < count; ++i)
+                        direct = plan.destinations[route + i] == route + i;
+                    if (window_device && !direct) {
                         auto& p = impl_->host_plan[0];
                         const size_t cap = (size_t) impl_->pinned_plan_capacity;
                         const size_t dest_off = cap * (3 * sizeof(Exl3Mat) + 3 * sizeof(int));
@@ -5013,7 +5177,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                                             cudaMemcpyHostToDevice, st) != cudaSuccess)
                             throw std::runtime_error("exl3: window device destination upload failed");
                         scatter_dest = (const int*) dev;
-                    } else if (!wave_arm &&
+                    } else if (!direct && !wave_arm &&
                         cudaMemcpyAsync(batch.destinations.p, plan.destinations.data() + route, (size_t) count * sizeof(int),
                                         cudaMemcpyHostToDevice, st) != cudaSuccess)
                         throw std::runtime_error("exl3: destination upload failed");
@@ -5021,6 +5185,12 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                         const long units = (n & 7) == 0 ? (elements >> 3) : elements;
                         scatter_f16_to_f16_route_output<<<(unsigned) ((units + 255) / 256), 256, 0, st>>>(
                             batch.rows.p, scatter_dest, p2p_parts16_out, count, n);
+                    } else if (direct) {
+                        f16_to_f32_rows_kernel<<<(unsigned) ((elements + 255) / 256), 256, 0, st>>>(
+                            batch.rows.p, out + (size_t) route * n, elements);
+                    } else if (primary_window) {
+                        scatter_f16_route_output<<<(unsigned) ((elements + 255) / 256), 256, 0, st>>>(
+                            batch.rows.p, scatter_dest, out, count, n);
                     } else {
                         scatter_route_output<<<(unsigned) ((elements + 255) / 256), 256, 0, st>>>(
                             batch.output.p, scatter_dest, out, count, n);
@@ -5138,6 +5308,16 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
             impl_->up_ms += stagems;
             impl_->ffn_ms += ffnms;
         }
+        if (sample) {
+            sample->wall_us = std::chrono::duration<double, std::micro>(
+                std::chrono::steady_clock::now() - call_started).count();
+            sample->hits += impl_->hits;
+            sample->misses += impl_->misses;
+            sample->moves += impl_->moves;
+            sample->plan_us += 1000 * impl_->prof_plan_ms;
+            sample->prep_us += 1000 * impl_->prof_prep_ms;
+            sample->stage_us += 1000 * impl_->prof_join_ms;
+        }
         if (timing) {
             impl_->call_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - call_started).count();
             if (layer + 1 == impl_->layer_hi) {
@@ -5202,7 +5382,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                 impl_->pipe_waves = 0;
             }
         }
-        if (prof && layer + 1 == impl_->layer_hi) {   // the window's totals over its per-layer calls
+        if (impl_->prof && layer + 1 == impl_->layer_hi) {   // the window's totals over its per-layer calls
             std::fprintf(stderr,
                 "exl3 prof [%d,%d) M=%d routes=%lld groups=%lld (groups==distinct experts, expert-major plan; "
                 "route reuse %.2fx): per-expert route rows 1:%lld 2:%lld 3:%lld 4:%lld 5:%lld 6-8:%lld 9-15:%lld "

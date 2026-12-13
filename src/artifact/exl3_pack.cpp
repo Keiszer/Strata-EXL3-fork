@@ -4,6 +4,7 @@
 #include "strata/artifact/exl3_model.hpp"
 #include "strata/artifact/safetensors.hpp"
 #include "strata/core/layout.hpp"
+#include "strata/core/mimo_geometry.hpp"   // mimo_json: the tiny config.json reader
 #include "strata/kernels/exl3.hpp"
 #include "strata/kernels/cpu/exl3.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -19,6 +20,8 @@
 #include <thread>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <sstream>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -468,10 +471,39 @@ bool stage_exl3(Exl3Pack::Impl& im, const RoleSpec& r, const ModelGeometry& g, c
 // against the read and nothing else could hold them.
 bool stage_exl3_requantized(Exl3Pack::Impl& im, const RoleSpec& r, const ModelGeometry& g, const std::string& hf_base,
                             const std::string& engine_name, WeightTable& wt, std::string& err, uint64_t& bytes_out,
-                            void* q8_scratch) {
+                            void* q8_scratch, const SafetensorsFile* direct) {
     Exl3Linear L;
     try { L = im.linear_tracked(hf_base); } catch (const std::exception& e) { err = e.what(); return false; }
     const int n_in = L.in(), n_out = L.out();
+    // Optional direct BF16 -> Q8_0 file from tools/qwen38_dense_q8.py.
+    // Its rows already have the GDN V-head permutation. Never permute twice.
+    if (direct) {
+        const std::string key = "strata.qwen38.q8_0.tiled_v1." + hf_base;
+        const StTensor* t = direct->find(key);
+        const int64_t stride = ggml_row_size(GGML_TYPE_Q8_0, n_in);
+        const size_t bytes = (size_t) n_out * stride;
+        if (!t || t->dtype != "U8" || t->shape != std::vector<int64_t>{n_out, stride} || t->nbytes() != bytes) {
+            err = "exl3: missing or invalid direct Q8_0 tensor " + key + " in " + direct->path();
+            return false;
+        }
+        void* data = im.alloc(bytes);
+        const auto rc = cudaMemcpy(data, direct->data(*t), bytes, cudaMemcpyHostToDevice);
+        if (rc != cudaSuccess) {
+            err = "exl3: direct Q8_0 upload failed for " + key + ": " + cudaGetErrorString(rc);
+            return false;
+        }
+        WeightRef w;
+        w.native_data = data;
+        w.native_type = (int) GGML_TYPE_Q8_0;
+        w.native_q8_1 = q8_scratch;
+        w.ne0 = n_in;
+        w.ne1 = n_out;
+        w.elements = (int64_t) n_in * n_out;
+        w.kind = WeightKind::Verbatim;
+        wt.set(engine_name, w);
+        bytes_out += bytes;
+        return true;
+    }
     const int words = L.words();
     auto fail = [&](const char* what, cudaError_t e) {
         err = std::string("exl3: ") + engine_name + ": " + what + ": " + cudaGetErrorString(e);
@@ -591,11 +623,48 @@ bool stage_exl3_requantized(Exl3Pack::Impl& im, const RoleSpec& r, const ModelGe
     return true;
 }
 
+// geometry.hpp's Flash-Next branch hardcodes n_expert = 512 (with the comment "pruned variants
+// (GSQ-RCO Coder) ship fewer"). check_one() validates every tensor against that, so a pruned
+// 256-expert model fails as "blk.0.ffn_gate_inp.weight ne1 is 256, the kernels require 512".
+//
+// Read the real counts from the model's own config.json. Only n_expert / n_expert_used are
+// overridden: n_embd and n_layers already match Flash-Next (2560 / 48) in that branch, and the
+// kernels are parameterized on g.n_expert (the 512/k=10 fast paths are gated and simply drop out).
+//
+// Tolerant by design: a missing file, a non-object, or an absent key leaves the struct defaults,
+// so a 512-expert model and any dir without config.json behave exactly as before.
+bool exl3_geometry_from_config(const std::string& dir, ModelGeometry& g) {
+    std::ifstream in(dir + "/config.json", std::ios::binary);
+    if (!in) return false;
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const std::string text = ss.str();   // the parser holds a reference: `text` must outlive it
+    mimo_json::Parser p(text);
+    std::shared_ptr<mimo_json::Value> doc = p.document();
+    if (!doc || doc->type != mimo_json::Value::Type::Object) return false;
+
+    const mimo_json::Value* scope = doc.get();
+    if (const mimo_json::Value* tc = doc->find("text_config"); tc != nullptr && tc->type == mimo_json::Value::Type::Object)
+        scope = tc;
+
+    int64_t v = 0;
+    bool any = false;
+    // Qwen-style configs use num_experts; DeepSeek-style use n_routed_experts. Accept both.
+    if (mimo_json::get_int(scope, "num_experts", v) || mimo_json::get_int(scope, "n_routed_experts", v)) {
+        if (v > 0 && v <= 512) { g.n_expert = v; any = true; }
+    }
+    if (mimo_json::get_int(scope, "num_experts_per_tok", v)) {
+        if (v > 0 && v <= 64) { g.n_expert_used = v; any = true; }
+    }
+    return any;
+}
+
 bool Exl3Pack::build(WeightTable& wt, std::string& err, void* stream, int layer_lo, int layer_hi) {
     (void) stream;
     Impl& im = *impl_;
     try {
-        const ModelGeometry g;
+        ModelGeometry g;
+        (void) exl3_geometry_from_config(im.dir, g);   // keeps the struct defaults when absent
         int device = -1;
         if (layer_lo < 0 || layer_lo >= layer_hi || layer_hi > (int) g.n_layers || !im.dev_allocs.empty() ||
             cudaGetDevice(&device) != cudaSuccess || device != im.device) {
@@ -666,6 +735,15 @@ bool Exl3Pack::build(WeightTable& wt, std::string& err, void* stream, int layer_
         // requantizes just those roles (a bisect aid).  Both are A/B arms, and the way back if a machine
         // prefers the trellis.  The q8_1 scratch is shared: the projections are serialized, as in NativeDense.
         const char* dense_env = std::getenv("STRATA_EXL3_DENSE");
+        std::unique_ptr<SafetensorsFile> direct;
+        if (const char* file = std::getenv("STRATA_EXL3_DENSE_Q8_FILE"); file && *file) {
+            if ((dense_env && *dense_env && std::strcmp(dense_env, "q8_0") != 0) ||
+                g.n_layers != 48 || g.ssm_k_heads != 16 || g.ssm_v_heads != 48 || g.ssm_state_size != 128)
+                throw std::runtime_error("direct Q8_0 requires Qwen3.8 Flash Next and STRATA_EXL3_DENSE=q8_0");
+            direct = std::make_unique<SafetensorsFile>(file);
+            if (direct->tensors().size() != 301)
+                throw std::runtime_error("expected 301 direct Q8_0 tensors in " + direct->path());
+        }
         const std::string dense_only = dense_env != nullptr && std::strncmp(dense_env, "only:", 5) == 0 ? dense_env + 5 : "";
         const bool dense_q5 = !(dense_env != nullptr && std::strcmp(dense_env, "exl3") == 0);
         auto use_q5 = [&](const RoleSpec& r) {
@@ -696,7 +774,7 @@ bool Exl3Pack::build(WeightTable& wt, std::string& err, void* stream, int layer_
                              (size_t) strata::kernels::native_q8_1_bytes((int) max_in));
         }
         for (const RoleSpec& r : kGlobal)
-            if (r.exl3 && !(use_q5(r) ? stage_exl3_requantized(im, r, g, r.hf, r.engine, wt, err, exl3_bytes_, q8_scratch)
+            if (r.exl3 && !(use_q5(r) ? stage_exl3_requantized(im, r, g, r.hf, r.engine, wt, err, exl3_bytes_, q8_scratch, direct.get())
                                       : stage_exl3(im, r, g, r.hf, r.engine, wt, err, exl3_bytes_))) return false;
         for (int layer = layer_lo; layer < layer_hi; ++layer) {
             const bool qsa = (layer % 4) == 3;
@@ -708,7 +786,7 @@ bool Exl3Pack::build(WeightTable& wt, std::string& err, void* stream, int layer_
                     if (r.gdn_only && qsa) continue;
                     std::string eng = "blk." + std::to_string(layer) + "." + r.engine;
                     if (!(use_q5(r) ? stage_exl3_requantized(im, r, g, kLayerPrefix + std::to_string(layer) + "." + r.hf,
-                                                             eng, wt, err, exl3_bytes_, q8_scratch)
+                                                             eng, wt, err, exl3_bytes_, q8_scratch, direct.get())
                                     : stage_exl3(im, r, g, kLayerPrefix + std::to_string(layer) + "." + r.hf, eng, wt,
                                                  err, exl3_bytes_)))
                         return false;
@@ -719,6 +797,10 @@ bool Exl3Pack::build(WeightTable& wt, std::string& err, void* stream, int layer_
             if (!for_each(qsa ? kQsa : kGdn, qsa ? sizeof kQsa / sizeof kQsa[0] : sizeof kGdn / sizeof kGdn[0]))
                 return false;
         }
+
+        if (direct)
+            std::fprintf(stderr, "exl3: direct BF16 -> Q8_0 dense projections and head loaded from %s\n",
+                         direct->path().c_str());
 
         // ---- validate against the engine's own shape contract
         if (layer_lo == 0 && layer_hi == (int) g.n_layers) {

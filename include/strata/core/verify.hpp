@@ -118,6 +118,7 @@ struct VerifyHits {
     VerifyExternalGraph external_graph;
     VerifyPeerP2P peer_p2p;
     VerifyExl3AllResident exl3_ar;
+    DeviceExpertPool device_pool;
     const int32_t* d_res = nullptr;      ///< device [n_layers * n_expert] slot or -1
     const int32_t* h_res = nullptr;      ///< host [n_layers * n_expert] slot or -1 (when all >= 0 in stage: zero-doorbell)
     const uint8_t* cache_base = nullptr; ///< slot 0 of the VRAM expert arena

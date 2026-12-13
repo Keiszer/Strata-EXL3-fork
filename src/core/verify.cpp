@@ -609,6 +609,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: external experts cannot use a GGUF residency table";
         return false;
     }
+    if (hits.device_pool && (!hits.device_pool.user || !hits.external_experts || hits.external_graph.user ||
+        hits.peer_p2p.user || hits.exl3_ar.user || remote_opt_ || always_publish_ ||
+        lb_ != 0 || (le_ >= 0 && le_ != g.n_layers))) {
+        err = "verify: device pool requires a single unpipelined external expert stream";
+        return false;
+    }
     if (const auto& eg = hits.external_graph; eg.user &&
         (!hits.external_experts || !eg.refresh || !eg.hits || !eg.publish || !eg.skip ||
          !eg.copy_misses || !eg.begin_host || !eg.end_host || remote_opt_ || always_publish_ ||
@@ -931,7 +937,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const int64_t TS = (s.idx_block - 1) * ID;
     const bool ple_on = ss.ple.ready() && ple_stage();
     auto Rt = [&](int t) { return R_ + (size_t) t * HC * N; };
-    const int G = (split_ && T >= 2 && !batch_rec_ && !hits_.external_graph.user && !hits_.peer_p2p.user &&
+    const int G = (split_ && T >= 2 && !batch_rec_ && !hits_.external_graph.user && !hits_.peer_p2p.user && !hits_.device_pool &&
                    !(ar_on() && hits_.external_experts)) ? 2 : 1;
     // Pipelined windows must wait for the host verdict/snapshot fence before mutating state.
     const bool self_commit = T == 1 && !always_publish_ && !batch_rec_ && !g_qfuse() && one_token_self_commit();   // see Verifier::commit
@@ -1706,6 +1712,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 p2p.capture_publish(p2p.user, T, (int) l, xm, parts_ + (size_t) tb * K * N,
                                     ids_ + tb * K, n, (int) K, m_ids_ + tb * K, m_seq_,
                                     (uint32_t) ((l - lb_) * G + grp + 1), cs);
+#if defined(STRATA_USE_HIP)
+            } else if (hits_.device_pool) {
+                // The graph keeps mixed_ live through the shared expert and waits
+                // below before consuming parts_. Device windows have one group.
+                doorbell_publish_ids(ids_, (int) (n * K), m_ids_, m_seq_, (uint32_t) (l + 1), cs);
+#endif
             } else if (hits_.external_graph.user) {
                 const auto& eg = hits_.external_graph;
                 eg.publish(eg.user, (int) l, xm, ids_ + tb * K, n, (int) K,
@@ -1877,7 +1889,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (eg.peer_user) eg.copy_peer(eg.peer_user,parts_out,n*(int)K,eg.skip(eg.user),ring,cs);
             } else {
                 wait_flag_ge(m_flag_, ring, cs);
-                copy_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K * N, cs);
+                if (!hits_.device_pool)
+                    copy_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K * N, cs);
             }
         } else if (ar_on()) {
             stamp(l, 19, grp);
@@ -2664,7 +2677,13 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (remote_opt_) remote_opt_->begin(h_w_ + (size_t) tb * ss.k, tb, n);
         const auto& eg = hits_.external_graph;
         const bool serve_external = !eg.user || eg.begin_host(eg.user, (int) l);
-        if (pool != nullptr && serve_external)
+        if (hits_.device_pool) {
+            if (!hits_.device_pool.run(hits_.device_pool.user, (int) l, mixed_, h_ids_, n, (int) ss.k, parts_)) {
+                err = "verify: device expert pool failed at layer " + std::to_string(l) +
+                      released_note(release_gpu_waits(5000));
+                return false;
+            }
+        } else if (pool != nullptr && serve_external)
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
         if (hits_.peer_p2p.failed && hits_.peer_p2p.failed(hits_.peer_p2p.user)) {
@@ -3023,7 +3042,7 @@ bool Verifier::wait_commit(std::string& err) {
 bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& err) {
     // (the peer P2P hooks are recorded into a batch window by the same code as into a solo one: its latch, each
     // layer's publish and join; the host announces each window in run_slot_rows / batch_launch, as run() does)
-    if (hits_.external_graph.user) { err = "verify: external graph experts support one sequence"; return false; }
+    if (hits_.external_graph.user || hits_.device_pool) { err = "verify: external graph experts support one sequence"; return false; }
     const OnDevice on_device(device_);
     if (g_ == nullptr || ss_ == nullptr) { err = "verify: init_slots before init"; return false; }
     if (slots.empty()) {
@@ -3758,7 +3777,7 @@ bool Verifier::prestage(int T, const int32_t* tokens, int64_t pos0, const int32_
 }
 
 bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string& err) {
-    if (hits_.external_graph.user || hits_.peer_p2p.user) { err = "verify: external graph experts support one window in flight"; return false; }
+    if (hits_.external_graph.user || hits_.peer_p2p.user || hits_.device_pool) { err = "verify: external graph experts support one window in flight"; return false; }
     const OnDevice on_device(device_);
     if (fl_active_) { err = "verify: a window is already in flight on this verifier"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }

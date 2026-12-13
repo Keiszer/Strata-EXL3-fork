@@ -465,6 +465,45 @@ The prompts answer correctly, with and without PLE:
 
 `--stop-eos` stops at `<|im_end|>`; without it the sampler keeps going past the end of the turn.
 
+## Direct Q8_0 dense weights for Qwen3.8 Flash Next
+
+For a matching BF16 checkpoint, build a separate file once with CPU PyTorch
+and safetensors. This bypasses EXL3 reconstruction for the 300 dense projections
+and output head. The converter keeps the input embedding, PLE, router and
+routed experts out of this file. Their existing sources stay in use.
+
+```bash
+python tools/qwen38_dense_q8.py ../models/qwen38-flash-next-coder-pruned-bf16 \
+    ../models/qwen38-flash-next-coder-pruned-dense-q8_0.safetensors
+python tools/test_qwen38_dense_q8.py
+```
+
+The [pinned launcher](../examples/qwen38-pruned-pinned.sh) uses this filename
+under its models directory when present and Q8_0 is selected. Set
+`STRATA_EXL3_DENSE_Q8_FILE=''` to reproduce the original conversion from EXL3.
+Outside this launcher, set the variable to the file path to opt in. A missing
+explicit file, incompatible dimensions or a different dense mode causes a load
+error. Use the BF16 source of the deployed model. Shape checks cannot identify
+a different fine-tune with the same dimensions.
+
+The file contains U8 tensors with 34 bytes per 32 weights and the GDN V heads
+in Strata order. The pinned RX 9070 run loaded 3,592.6 MiB of dense linears and
+retained 121 GPU cache slots per layer with speculation off.
+
+### Optional RDNA4 activation path
+
+With the direct Q8_0 file loaded, set `STRATA_EXL3_Q8_FP16=1` for the
+single-GPU HIP CLI on gfx1200 or gfx1201 with `SPEC=0`. This experiment keeps
+the same 34-byte blocks. It converts activations to FP16 in registers and
+uses FP32 accumulation for single-row attention projections and the output
+head. It leaves shared experts and routed experts alone. The option is off
+by default and excludes server, batch and chunked prefill modes.
+
+For DFlash2, `STRATA_EXL3_TOKEN_DEVICE=1` also runs the serial prompt
+through the device expert path. The RX 9070 [repeatability and timing tests](../bench/results/2026-12-12-qwen38-pruned-rx9070/verification/README.md)
+found faster prompt processing and a repeated passage on one creative prompt.
+The pinned launcher keeps that setting optional with speculation.
+
 ## Tokenizer
 
 The EXL3 model ships HuggingFace tokenizer files, but the tokenizer is the **same byte-level BPE as the
@@ -512,6 +551,16 @@ per-tile path allocates no events and behaves exactly as before.  Host-IO decode
 unchanged by all three. `STRATA_EXL3_TIME=1` adds per-window pool/upload/FFN/stream-sync/cache/
 eviction counters to stderr, and under `STRATA_EXL3_PIPE` an event-measured staging-vs-FFN
 overlap line.
+
+For a single primary GPU using the EXL3 device token or verification path,
+set `STRATA_EXL3_POOL_TRACE` to a **new writable CSV path**. This opt-in
+diagnostic buffers the first 65,536 layer calls in host memory and writes
+them when the expert stream closes. It reports dropped records on overflow.
+Each record contains the layer, row count, wave and transfer counts, cache
+activity, an ordered expert ID hash and host times in microseconds. Sync
+time includes outstanding GPU work. It cannot be added to GPU event times.
+Use a separate process without tracing for throughput. See the
+[RX 9070 measurements and analysis](../bench/results/2026-12-12-qwen38-pruned-rx9070/verification/pool/README.md).
 
 A fourth knob, this one on the host read path rather than the kernels: **`STRATA_EXL3_NO_PREAD=1`
 as an explicit warm-serving choice** (opt-in, OFF by default, no default changed).  It switches
@@ -607,6 +656,53 @@ and zero-scratch register residency checks) are adapted from [adelj88/rmtile](ht
 ([u/No-Assist-4041](https://www.reddit.com/user/No-Assist-4041/) on Reddit, MIT).
 
 ## DFlash2 speculative drafting from a compressed EXL3 drafter
+
+For DFlash2, the optional `--draft-conf P` sets a cumulative confidence cutoff in
+the CLI and the serial server loop. The verifier always checks the anchor. It adds
+proposals in order while the product of their selector scores is at least P, up to
+`--spec` rows including the anchor. A value of zero disables trimming. This option
+overrides the DFlash2 environment rules. The selector normalizes over its top 16
+candidates, so the score is only an estimate of acceptance. `--spec-min-p` applies to MTP.
+
+With `--spec 6` and no explicit `--draft-conf`, `STRATA_DF2_CONFIDENCE_WINDOW=1`
+chooses three or six rows based on the product of all five proposal scores.
+Adding `STRATA_DF2_ADAPT_MIN_P=1` raises its cutoff from 0.20 to 0.30 when the
+smoothed fraction of windows accepting both of the first two drafts falls below
+60% after at least six observations. It returns to 0.20 at 75%. The average
+starts at 70% and weights each new result by 1/8. It resets with each request.
+The older CLI history-only `STRATA_DF2_ADAPT_WINDOW=1` takes precedence over these
+two environment switches.
+
+### Optional RDNA4 MXFP4 checkpoint
+
+On a HIP build for gfx1200 or gfx1201 the same `--draft dflash2 --draft-model DIR`
+interface also accepts a packed MXFP4 checkpoint. The default pinned launcher
+still selects the EXL3 drafter when speculation is enabled. For the RX 9070
+profile, start with the Inco AI Qwen3.8-Flash-Next-DFlash2 BF16 directory
+containing `model.safetensors` and `config.json`. Use Python with NumPy, PyTorch
+and safetensors. The output directory must be new.
+
+```bash
+python tools/dflash2_mxfp4.py "$BF16_DIR" ../models/qwen38-dflash2-mxfp4
+DF2_FORMAT=mxfp4 SPEC=6 DRAFT_CONF=0.50 ./examples/qwen38-pruned-pinned.sh
+```
+
+The format tag `strata_dflash2_mxfp4_v1` in `config.json` selects the HIP path.
+Each of 36 projections stores E2M1 weights in wave order plus one E8M0 byte per
+32 input channels. For each group the converter tries three nearby powers of two
+and minimizes squared reconstruction error. It constrains the exponent to −8
+through 6 so every scaled magnitude fits exactly in E4M3. The kernel expands
+the nibbles in registers and runs FP8 WMMA with FP32 accumulation. Activation
+rows are scaled individually. K/V and gate/up share their input quantization,
+and the gate/up reduction includes SwiGLU. Prompt batches use eight-row tiles.
+
+The remaining tensors follow the existing EXL3 drafter's storage conventions.
+The embedding, shared head, target dense weights, expert arena and PLE follow
+the same settings for both formats. See the [RX 9070 comparison](../bench/results/2026-12-12-qwen38-pruned-rx9070/drafter-comparison.md)
+for measured memory, speed and agreement with Q8_0. Run `python tools/test_dflash2_mxfp4.py`
+for packing checks and the HIP target `dflash2_mxfp4_test` for GPU arithmetic.
+
+### EXL3 checkpoint
 
 Strata v0.2.13 upstream added a DFlash2 block drafter for Qwen3.8-Flash-Next that ran the drafter's
 36 linear layers from a Q8_0/Q4_0 pack. This fork runs the same drafter **directly compressed**:

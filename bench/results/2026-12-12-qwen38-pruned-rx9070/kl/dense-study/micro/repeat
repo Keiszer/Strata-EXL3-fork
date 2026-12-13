@@ -1,0 +1,4 @@
+set -e
+for i in 1 2 3 4 5;do
+  ./bench $(printf '%s\n' {0..5}.bin| shuf) > "run$i.csv"
+done

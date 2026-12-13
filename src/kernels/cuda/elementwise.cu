@@ -350,6 +350,25 @@ __global__ void doorbell_publish_res_kernel(const float* __restrict__ x, const i
     }
 }
 
+#if defined(__HIPCC__)
+// A full window has 60 IDs at T=6, K=10. Use one small block and store the
+// capture-time ring directly, avoiding a read of the mapped host sequence.
+__global__ void doorbell_publish_ids_kernel(const int32_t* ids, int count, int32_t* out, uint32_t* seq, uint32_t ring) {
+    for (int i = threadIdx.x; i < count; i += blockDim.x) out[i] = ids[i];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        *(volatile uint32_t*) seq = ring;
+        __threadfence_system();
+    }
+}
+
+void doorbell_publish_ids(const int32_t* ids, int count, int32_t* out, uint32_t* seq, uint32_t ring, void* stream) {
+    doorbell_publish_ids_kernel<<<1, 64, 0, (cudaStream_t) stream>>>(ids, count, out, seq, ring);
+    check_launch("doorbell_publish_ids");
+}
+#endif
+
 // #649 (HIP, STRATA_DOORBELL_STORE=1): the same publish, but the ring is STORED (the step's own number, known at
 // capture) instead of read-modify-written over PCIe - one store, no read of host memory from the GPU.
 __global__ void doorbell_publish_value_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,

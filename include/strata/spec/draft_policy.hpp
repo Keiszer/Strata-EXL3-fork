@@ -19,6 +19,49 @@
 
 namespace strata::spec {
 
+// --draft-conf checks every prefix. The anchor is always verified, even
+// when the first proposal misses the cutoff. Zero disables trimming.
+inline int df2_prefix_window(const float* scores, int cap, double cutoff) {
+    if (cutoff == 0.0) return cap;
+    double product = 1.0;
+    for (int i = 0; i < cap - 1; ++i) {
+        product *= scores[i];
+        if (!(product >= cutoff)) return i + 1;
+    }
+    return cap;
+}
+
+// Only for a six-row DFlash2 graph. These scores are conditional on
+// the selector's top 16 candidates, so the product is a ranking signal,
+// not a calibrated probability of target acceptance. Keeping two widths
+// limits graph captures and avoids scoring the tail of uncertain windows.
+inline int df2_confidence_window(const float* scores, float min_p = 0.20f) {
+    float confidence = 1.f;
+    for (int i = 0; i < 5; ++i) confidence *= scores[i];
+    return confidence >= min_p ? 6 : 3;
+}
+
+// One controller per request. Both widths test the first two proposals.
+// The overall accepted / offered ratio rises mechanically on short windows.
+class Df2Acceptance {
+public:
+    float min_p() const { return raised_ ? 0.30f : 0.20f; }
+    void observe(int rows, int accepted) {
+        if (rows < 3) return;  // Anchor only or a context-limited tail.
+        if (raised_) ++raised_rounds_;
+        prefix_ += ((accepted >= 2 ? 1.0 : 0.0) - prefix_) / 8.0;
+        if (++rounds_ >= 6 && prefix_ < 0.60) raised_ = true;
+        if (prefix_ >= 0.75) raised_ = false;
+    }
+    int raised_rounds() const { return raised_rounds_; }
+    int rounds() const { return rounds_; }
+
+private:
+    double prefix_ = 0.70;
+    bool raised_ = false;
+    int rounds_ = 0, raised_rounds_ = 0;
+};
+
 class DraftPolicy {
 public:
     static constexpr int kMaxT = 8;

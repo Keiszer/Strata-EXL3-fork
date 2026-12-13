@@ -4,7 +4,7 @@
 // work) and adapted for this fork's direct-compressed EXL3 drafter: the DF2P pack reader, the Q8/Q4 weight
 // tiling and the planar-quantized activation chain are gone; the loader reads the HF model directory
 // (config.json + model.safetensors, the fork's own safetensors reader), the 36 quantized linears run through
-// the EXL3 trellis GEMV with f32 activations, the raw F16 projections through the direct F16 GEMV, and the
+// EXL3 GEMV or RDNA4 MXFP4 W4A8, the raw F16 projections through the direct F16 GEMV, and the
 // head is whichever form the target already holds (the borrowed Q8_0 native head or the trellis head).
 #include "strata/core/dflash2.hpp"
 
@@ -71,6 +71,7 @@ float f16_to_f32(uint16_t h) {
 
 /// The whole dflash_config block + the model dims the drafter needs, from the directory's config.json.
 struct Cfg {
+    bool mxfp4 = false;
     int hidden = 0, layers = 0, heads = 0, kv_heads = 0, head_dim = 0, inter = 0, window = 0, vocab = 0;
     int conv_group = 0, conv_kernel = 0, mask_token = 0, rank = 0, top_k = 0, block = 0;
     float theta = 10000.0f, eps = 1e-6f;
@@ -89,6 +90,14 @@ Cfg read_cfg(const std::string& dir) {
     Cfg c;
     int64_t i = 0;
     double num = 0.0;
+    if (const auto* q = doc->find("quantization_config")) {
+        const auto* method = q->find("quant_method");
+        if (method && method->str == "strata_dflash2_mxfp4_v1") {
+            if (!mimo_json::get_int(q, "block_size", i) || i != 32)
+                throw std::runtime_error("dflash2: MXFP4 requires block_size 32");
+            c.mxfp4 = true;
+        }
+    }
     auto int_of = [&](const char* key, int& out) { if (mimo_json::get_int(doc.get(), key, i)) out = (int) i; };
     int_of("hidden_size", c.hidden);
     int_of("num_hidden_layers", c.layers);
@@ -131,11 +140,12 @@ Dflash2Drafter::~Dflash2Drafter() {
         if (e) cudaGraphExecDestroy(e);
     auto fr = [](void* p) { if (p) cudaFree(p); };
     fr(blob_);
+    fr(mx_scratch_);
     fr(tag_); fr(d_meta_); fr(xq_); fr(xil_); fr(rt_ctx_); fr(rope_inv_);
     for (int l = 0; l < 8; ++l) { fr(kring_[l]); fr(vring_[l]); }
     fr(fcy_); fr(hctx_); fr(kc_); fr(vc_); fr(h_); fr(xn_); fr(xc_); fr(dyn_); fr(q_); fr(qn_); fr(k_); fr(v_); fr(kblk_);
     fr(ao_); fr(o_); fr(gate_); fr(up_); fr(mlp_); fr(part_); fr(fn_);
-    fr(logits_); fr(topval_); fr(hsel_); fr(toptok_); fr(topscratch_);
+    fr(draft_ids_); fr(logits_); fr(topval_); fr(hsel_); fr(toptok_); fr(topscratch_);
     if (h_meta_) cudaFreeHost(h_meta_);
     if (h_out_) cudaFreeHost(h_out_);
     if (cs_) cudaStreamDestroy(cs_);
@@ -185,6 +195,7 @@ bool Dflash2Drafter::alloc(std::string& err) {
               dev(&mlp_, B * N_) && dev(&part_, (size_t) kernels::kDf2MaxChunks * 8 * 32 * 130) && dev(&fn_, B * N_) &&
               dev(&topval_, kDrafts * kernels::kDf2TopK) && dev(&toptok_, kDrafts * kernels::kDf2TopK) &&
               dev(&hsel_, kDrafts * rank_) && dev(&topscratch_, (size_t) kDrafts * kernels::kDf2TopBlocks * kernels::kDf2TopK * 2);
+    if (mxfp4_) ok = ok && dev(&mx_scratch_, kernels::kDf2MxScratchFloats);
     ok = ok && dev(&tag_, (size_t) kRing);
     for (int l = 0; ok && l < L_; ++l) ok = dev(&kring_[l], (size_t) kRing * NKV_ * HD_) && dev(&vring_[l], (size_t) kRing * NKV_ * HD_);
     if (!ok) { err = "dflash2: the drafter's buffers do not fit in VRAM"; return false; }
@@ -225,11 +236,22 @@ bool Dflash2Drafter::load(const std::string& dir, int device, std::string& err) 
         err = "dflash2: the checkpoint's shape is not the Flash-Next drafter this engine was written for";
         return false;
     }
-    if (!strata::kernels::exl3_dense_mr_available()) {
+    mxfp4_ = cfg.mxfp4;
+    if (mxfp4_) {
+#if defined(STRATA_USE_HIP)
+        if (!kernels::df2_mx_available(device)) {
+            err = "dflash2: MXFP4 requires an RDNA4 GPU and a matching gfx1200/gfx1201 HIP build";
+            return false;
+        }
+#else
+        err = "dflash2: MXFP4 requires the RDNA4 HIP backend";
+        return false;
+#endif
+    } else if (!strata::kernels::exl3_dense_mr_available()) {
         err = "dflash2: this build has no gfx11 EXL3 dense GEMV (the compressed drafter needs it; build for gfx1100-class HIP)";
         return false;
     }
-    // the weights: one safetensors file, three storage forms
+    // One safetensors file containing projection groups, raw F16 weights and norms.
     std::unique_ptr<strata::SafetensorsFile> st;
     try {
         st = std::make_unique<strata::SafetensorsFile>(dir + "/model.safetensors");
@@ -239,7 +261,7 @@ bool Dflash2Drafter::load(const std::string& dir, int device, std::string& err) 
     }
     struct Want {
         std::string name;
-        int kind;   // 0 = EXL3 group, 1 = raw F16 kept native, 2 = widened to f32 (norms, conv base kernels)
+        int kind;   // 0 = quantized projection, 1 = raw F16 kept native, 2 = widened to f32 (norms, conv base kernels)
     };
     std::vector<Want> wants;
     wants.push_back({"fc", 0});
@@ -295,6 +317,18 @@ bool Dflash2Drafter::load(const std::string& dir, int device, std::string& err) 
         // every linear's trellis must be exactly its role's [in/16, out/16, 16*K] with integer K = 1..8 and
         // F16 suh[in] / svh[out]; the mul1 marker selects the codebook the kernels hard-code
         auto want_linear = [&](const std::string& base, int64_t n_in, int64_t n_out) -> bool {
+            if (mxfp4_) {
+                if (!want_shape(base + ".mxfp4", {n_out / 16, n_in / 32, 32, 8}, "U8", err) ||
+                    !want_shape(base + ".e8m0", {n_out / 16, n_in / 32, 16}, "U8", err))
+                    return false;
+                const auto& scales = *st->find(base + ".e8m0");
+                const auto* bytes = reinterpret_cast<const uint8_t*>(st->data(scales));
+                if (std::any_of(bytes, bytes + scales.nbytes(), [](uint8_t e) { return e < 119 || e > 133; })) {
+                    err = "dflash2: " + base + " MXFP4 exponent outside the E4M3 lookup range";
+                    return false;
+                }
+                return true;
+            }
             const strata::StTensor* tr = st->find(base + ".trellis");
             if (tr == nullptr || tr->shape.size() != 3 || tr->dtype != "I16" || tr->shape[0] != n_in / 16 ||
                 tr->shape[1] != n_out / 16 || tr->shape[2] % 16 != 0 || tr->shape[2] < 16 || tr->shape[2] > 128) {
@@ -352,9 +386,11 @@ bool Dflash2Drafter::load(const std::string& dir, int device, std::string& err) 
     };
     std::vector<Piece> pieces;
     uint64_t total = 0;
+    const std::vector<const char*> suffixes = mxfp4_ ? std::vector<const char*>{".mxfp4", ".e8m0"}
+                                                     : std::vector<const char*>{".trellis", ".suh", ".svh", ".mul1"};
     for (const Want& w : wants) {
         if (w.kind == 0) {
-            for (const char* s : {".trellis", ".suh", ".svh", ".mul1"}) {
+            for (const char* s : suffixes) {
                 const strata::StTensor* t = st->find(w.name + s);
                 if (t == nullptr) { err = "dflash2: " + w.name + s + " is missing"; return false; }
                 const uint64_t b = (t->nbytes() + 255) & ~(uint64_t) 255;
@@ -375,7 +411,7 @@ bool Dflash2Drafter::load(const std::string& dir, int device, std::string& err) 
     }
     vram_ += total;
     blob_bytes_ = total;
-    // upload: EXL3 and raw F16 straight through, the f32 tensors widened on the host first (bf16 by the exact
+    // upload: packed weights and raw F16 straight through, the f32 tensors widened on the host first (bf16 by the exact
     // shift, f16 by the exact widening - the checkpoint's values, only wider storage)
     std::vector<float> widen;
     for (const Piece& p : pieces) {
@@ -403,6 +439,17 @@ bool Dflash2Drafter::load(const std::string& dir, int device, std::string& err) 
     for (const Want& w : wants) {
         if (w.kind != 0) continue;
         Linear lg;
+        if (mxfp4_) {
+            const Piece* codes = piece_off(w.name + ".mxfp4");
+            const Piece* scales = piece_off(w.name + ".e8m0");
+            lg.mx = {blob_ + codes->off, blob_ + scales->off};
+            lg.ki = (int) codes->t->shape[1] * 2;
+            lg.nj = (int) codes->t->shape[0];
+            linears_.push_back(lg);
+            names_.push_back(w.name);
+            lin_bits_.push_back(4);
+            continue;
+        }
         const Piece* tr = piece_off(w.name + ".trellis");
         const Piece* su = piece_off(w.name + ".suh");
         const Piece* sv = piece_off(w.name + ".svh");
@@ -445,21 +492,24 @@ bool Dflash2Drafter::load(const std::string& dir, int device, std::string& err) 
                          (void*) (raws_[i].w + (size_t) raws_[i].rows * (size_t) (raws_[i].cols == 1 ? 1 : raws_[i].cols)),
                          (void*) blob_, (void*) (blob_ + blob_bytes_));
         for (size_t i = 0; i < names_.size(); ++i)
-            std::fprintf(stderr, "df2 lin %-52s trellis=%p ki %d nj %d bits %d\n", names_[i].c_str(), (void*) linears_[i].trellis,
+            std::fprintf(stderr, "df2 lin %-52s weights=%p ki %d nj %d bits %d\n", names_[i].c_str(),
+                         mxfp4_ ? (void*) linears_[i].mx.codes : (void*) linears_[i].trellis,
                          linears_[i].ki, linears_[i].nj, lin_bits_[i]);
     }
-    // the EXL3 workspaces this drafter's shapes need, BEFORE any graph capture (a lazy cudaMalloc inside a
-    // capture is fatal; generate.cpp does the same for the target's shapes)
-    for (size_t i = 0; i < linears_.size(); ++i) {
-        strata::kernels::exl3_gemv_reserve((int64_t) linears_[i].ki * 16, (int64_t) linears_[i].nj * 16);
-        strata::kernels::exl3_dense_mr_reserve_pair_shape(head_exl3_slot_, linears_[i].ki, linears_[i].nj, 64);
+    // Reserve before graph capture. MXFP4 has a private workspace in alloc().
+    if (!mxfp4_) {
+        for (const Linear& linear : linears_) {
+            kernels::exl3_gemv_reserve((int64_t) linear.ki * 16, (int64_t) linear.nj * 16);
+            kernels::exl3_dense_mr_reserve_pair_shape(head_exl3_slot_, linear.ki, linear.nj, 64);
+        }
     }
     if (!make_streams(err)) return false;
     const auto t0 = Clock::now();
     if (!alloc(err)) return false;
-    std::fprintf(stderr, "strata dflash2: drafter loaded from %s: %lld MiB of weights (%d EXL3 linears, direct "
-                         "trellis decode), buffers %.0f MiB, in %.1f s\n", dir.c_str(), (long long) (total >> 20),
-                 (int) linears_.size(), (double) (vram_ - total) / 1048576.0, ms_since(t0) / 1000.0);
+    std::fprintf(stderr, "strata dflash2: drafter loaded from %s: %lld MiB of weights (%d %s), buffers %.0f MiB, in %.1f s\n",
+                 dir.c_str(), (long long) (total >> 20),
+                 (int) linears_.size(), mxfp4_ ? "MXFP4 linears, FP8 WMMA" : "EXL3 linears, direct trellis decode",
+                 (double) (vram_ - total) / 1048576.0, ms_since(t0) / 1000.0);
     return true;
 }
 
@@ -502,6 +552,45 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, std::st
         err = "dflash2: the target's head has " + std::to_string(n_dvocab_) + " rows, the drafter expects " + std::to_string(vocab_);
         return false;
     }
+    if (const char* path = std::getenv("STRATA_DF2_VOCAB"); path && *path) {
+#if defined(STRATA_USE_HIP)
+        if (!head_ || head_->type() != 8) {
+            err = "dflash2: STRATA_DF2_VOCAB needs the shared Q8_0 output head";
+            return false;
+        }
+        // Same little-endian int32 IDs as tools/draft_vocab.py. Sort for locality
+        // and retain the full head's smallest-ID tie break in the compact top-k.
+        std::ifstream in(path, std::ios::binary | std::ios::ate);
+        const auto bytes = (std::streamoff) in.tellg();
+        if (!in || bytes < 4 * kernels::kDf2TopK || bytes > 4 * vocab_ || bytes % 4) {
+            err = std::string("dflash2: missing or invalid draft vocabulary: ") + path;
+            return false;
+        }
+        std::vector<int32_t> ids((size_t) bytes / 4);
+        if (!in.seekg(0).read(reinterpret_cast<char*>(ids.data()), bytes)) {
+            err = "dflash2: cannot read draft vocabulary";
+            return false;
+        }
+        std::sort(ids.begin(), ids.end());
+        if (ids.front() < 0 || ids.back() >= vocab_ ||
+            std::adjacent_find(ids.begin(), ids.end()) != ids.end()) {
+            err = "dflash2: duplicate or out-of-range draft token ID";
+            return false;
+        }
+        if (cudaMalloc((void**) &draft_ids_, bytes) != cudaSuccess ||
+            cudaMemcpy(draft_ids_, ids.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "dflash2: draft token map upload failed";
+            return false;
+        }
+        n_dvocab_ = (int64_t) ids.size();
+        vram_ += bytes;
+        std::fprintf(stderr, "strata dflash2: projecting %lld of %lld shared Q8_0 rows from %s\n",
+                     (long long) n_dvocab_, (long long) vocab_, path);
+#else
+        err = "dflash2: STRATA_DF2_VOCAB requires HIP";
+        return false;
+#endif
+    }
     if ((n_dvocab_ + kernels::kDf2TopBlocks - 1) / kernels::kDf2TopBlocks > 4096) { err = "dflash2: the head has too many rows for the top-k"; return false; }
     if (cudaMalloc((void**) &logits_, (size_t) kDrafts * (size_t) n_dvocab_ * 4) != cudaSuccess) { err = "dflash2: the draft logits do not fit"; return false; }
     vram_ += (uint64_t) kDrafts * (uint64_t) n_dvocab_ * 4;
@@ -520,14 +609,27 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, std::st
     return true;
 }
 
-void Dflash2Drafter::gemv_exl3(const Linear& m, const float* x, float* y, int rows, cudaStream_t cs) {
+void Dflash2Drafter::project(const Linear& m, const float* x, float* y, int rows, cudaStream_t cs) {
+#if defined(STRATA_USE_HIP)
+    if (mxfp4_) {
+        kernels::df2_mx_project(m.mx, {}, x, y, nullptr, rows, m.ki * 16, m.nj * 16, false, mx_scratch_, cs);
+        return;
+    }
+#endif
     const int bits = lin_bits_[&m - linears_.data()];
     strata::kernels::exl3_dense_gemv_multi(head_exl3_slot_, x, (long) m.ki * 16, m.trellis, m.suh, m.svh, m.ki, m.nj,
                                            bits, 2 /* mul1 */, rows, y, (long) m.nj * 16, cs, 0);
 }
 
-void Dflash2Drafter::gemv_exl3_pair(const Linear& a, const Linear& b, const float* x, float* ya, float* yb,
+void Dflash2Drafter::project_pair(const Linear& a, const Linear& b, const float* x, float* ya, float* yb,
                                     int rows, cudaStream_t cs, bool fuse_swiglu) {
+#if defined(STRATA_USE_HIP)
+    if (mxfp4_) {
+        if (a.ki != b.ki || a.nj != b.nj) throw std::runtime_error("dflash2: mismatched MXFP4 pair");
+        kernels::df2_mx_project(a.mx, b.mx, x, ya, yb, rows, a.ki * 16, a.nj * 16, fuse_swiglu, mx_scratch_, cs);
+        return;
+    }
+#endif
     const int bits_a = lin_bits_[&a - linears_.data()];
     const int bits_b = lin_bits_[&b - linears_.data()];
     if (bits_a == bits_b && a.ki == b.ki && a.nj == b.nj) {
@@ -538,8 +640,8 @@ void Dflash2Drafter::gemv_exl3_pair(const Linear& a, const Linear& b, const floa
             ya, (long) a.nj * 16, yb, (long) b.nj * 16, cs, fuse_swiglu, 0);
         return;
     }
-    gemv_exl3(a, x, ya, rows, cs);
-    gemv_exl3(b, x, yb, rows, cs);
+    project(a, x, ya, rows, cs);
+    project(b, x, yb, rows, cs);
     if (fuse_swiglu) kernels::df2_swiglu(ya, yb, ya, rows, a.nj * 16, cs);
 }
 
@@ -548,7 +650,7 @@ bool Dflash2Drafter::record_kv(int n, cudaStream_t cs, const float* hctx, const 
     try {
         for (int l = 0; l < L_; ++l) {
             const std::string p = "layers." + std::to_string(l) + ".";
-            gemv_exl3_pair(lin(p + "self_attn.k_proj"), lin(p + "self_attn.v_proj"), hctx, kc_, vc_, n, cs);
+            project_pair(lin(p + "self_attn.k_proj"), lin(p + "self_attn.v_proj"), hctx, kc_, vc_, n, cs);
             df2_kv_ring(kc_, vc_, f32(p + "self_attn.k_norm.weight"), pos, rt_ctx_, kring_[l], vring_[l], kRing, n, NKV_, eps_, cs,
                         tag_, d_meta_ + 18);
         }
@@ -565,7 +667,7 @@ bool Dflash2Drafter::record_context(const float* taps, int n, cudaStream_t cs, s
     try {
         const int tap_n = (int) taps_.size() * N_;
         df2_rope_table_inv(d_meta_ + 0, n, rope_inv_, rt_ctx_, cs);
-        gemv_exl3(lin("fc"), taps, fcy_, n, cs);   // taps rows are 5 * n_embd wide, fc's input width
+        project(lin("fc"), taps, fcy_, n, cs);   // taps rows are 5 * n_embd wide, fc's input width
         df2_rms(fcy_, f32("hidden_norm.weight"), hctx_, n, N_, eps_, cs);
         if (!record_kv(n, cs, hctx_, d_meta_ + 0, err)) return false;
         (void) tap_n;
@@ -592,32 +694,32 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err) {
             if (!skip_part("tiny")) df2_f16_gemv(xn_, N_, akp.w, dyn_, 640, (int) akp.cols, (int) akp.rows, B, cs);   // the attention convs' dynamic kernels (rows = the 640 outputs)
             if (!skip_part("small")) df2_conv(xn_, dyn_, 640, base_a, nullptr, xc_, B, N_, group_, cs);
             if (!skip_part("qkvo")) {
-                gemv_exl3(lin(p + "self_attn.q_proj"), xc_, q_, B, cs);
-                gemv_exl3_pair(lin(p + "self_attn.k_proj"), lin(p + "self_attn.v_proj"), xc_, k_, v_, B, cs);
+                project(lin(p + "self_attn.q_proj"), xc_, q_, B, cs);
+                project_pair(lin(p + "self_attn.k_proj"), lin(p + "self_attn.v_proj"), xc_, k_, v_, B, cs);
             }
             if (!skip_part("small")) df2_norm_rope_qk(q_, k_, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"), rt_blk_, qn_, kblk_, B,
                              NH_, NKV_, eps_, cs);
             if (!skip_part("attn")) df2_attention(qn_, kring_[l], vring_[l], kblk_, v_, d_meta_ + 17, kRing, window_, part_, ao_, cs, tag_, d_meta_ + 18);
-            if (!skip_part("qkvo")) gemv_exl3(lin(p + "self_attn.o_proj"), ao_, o_, B, cs);
+            if (!skip_part("qkvo")) project(lin(p + "self_attn.o_proj"), ao_, o_, B, cs);
             if (!skip_part("small")) df2_conv_rms(o_, dyn_ + 320, 640, base_a + 2 * N_, h_, f32(p + "post_attention_layernorm.weight"), xn_, B, N_, group_,
                          eps_, cs);
             if (!skip_part("tiny")) df2_f16_gemv(xn_, N_, mkp.w, dyn_, 640, (int) mkp.cols, (int) mkp.rows, B, cs);   // the mlp convs' dynamic kernels
             if (!skip_part("small")) df2_conv(xn_, dyn_, 640, base_m, nullptr, xc_, B, N_, group_, cs);
             if (!skip_part("mlp")) {
                 if (!skip_part("small")) {
-                    gemv_exl3_pair(lin(p + "mlp.gate_proj"), lin(p + "mlp.up_proj"), xc_, gate_, up_, B, cs, /*fuse_swiglu=*/true);
+                    project_pair(lin(p + "mlp.gate_proj"), lin(p + "mlp.up_proj"), xc_, gate_, up_, B, cs, /*fuse_swiglu=*/true);
                 } else {
-                    gemv_exl3_pair(lin(p + "mlp.gate_proj"), lin(p + "mlp.up_proj"), xc_, gate_, up_, B, cs, false);
+                    project_pair(lin(p + "mlp.gate_proj"), lin(p + "mlp.up_proj"), xc_, gate_, up_, B, cs, false);
                 }
             } else if (!skip_part("small")) {
                 df2_swiglu(gate_, up_, gate_, B, I_, cs);   // elementwise: safe in place
             }
-            if (!skip_part("mlp")) gemv_exl3(lin(p + "mlp.down_proj"), gate_, mlp_, B, cs);
+            if (!skip_part("mlp")) project(lin(p + "mlp.down_proj"), gate_, mlp_, B, cs);
             // the next layer's input norm, or after the last layer the final norm (-> fn_, the head and selector read rows 1..7)
             const std::string next_gamma = l + 1 < L_ ? "layers." + std::to_string(l + 1) + ".input_layernorm.weight" : std::string("norm.weight");
             df2_conv_rms(mlp_, dyn_ + 320, 640, base_m + 2 * N_, h_, f32(next_gamma), l + 1 < L_ ? xn_ : fn_, B, N_, group_, eps_, cs);
         }
-        // the selector's projection (raw F16) and the head over the whole vocabulary, both on rows 1..7
+        // the selector's projection (raw F16) and the head over the draft vocabulary, both on rows 1..7
         if (!skip_part("sel")) {
             const Raw16& hp = raw16("candidate_selector.hidden_projection.weight");
             df2_f16_gemv(fn_ + N_, N_, hp.w, hsel_, rank_, (int) hp.cols, (int) hp.rows, ndraft_, cs);
@@ -627,6 +729,12 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err) {
             // upstream's head path: the target's own native head, q8_1 activations of the drafter's rows
             static const bool il_on = [] { const char* e = std::getenv("STRATA_DF2_HEAD_IL"); return !(e && e[0] == '0'); }();
             strata::kernels::native_quantize_q8_1(fn_ + N_, xq_, N_, ndraft_, cs);
+#if defined(STRATA_USE_HIP)
+            if (draft_ids_) {
+                strata::kernels::native_q8_0_mmvq_indexed(head_->weights(), xq_, draft_ids_, logits_,
+                                                         N_, (int) n_dvocab_, ndraft_, cs);
+            } else
+#endif
             if (il_on && strata::kernels::native_mmvq_il_supported(head_->type(), ndraft_, (int) n_dvocab_)) {
                 strata::kernels::native_q8_1_interleave(xq_, xil_, N_, ndraft_, cs);
                 strata::kernels::native_mmvq_il(head_->type(), head_->weights(), xq_, xil_, logits_, N_, (int) n_dvocab_, ndraft_, cs);
@@ -639,7 +747,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err) {
                                                    m->bits, m->cb, ndraft_, logits_, (long) n_dvocab_, cs, m->frac);
         }
         if (!skip_part("head")) {
-            df2_topk(logits_, (int) n_dvocab_, nullptr, ndraft_, topscratch_, topval_, toptok_, cs);
+            df2_topk(logits_, (int) n_dvocab_, draft_ids_, ndraft_, topscratch_, topval_, toptok_, cs);
             df2_select(hsel_, topval_, toptok_, raw16("candidate_selector.predecessor_codebook.weight").w,
                        raw16("candidate_selector.successor_codebook.weight").w, rank_, ndraft_, d_meta_ + 16, out_tok_, out_prob_, cs);
         }
@@ -745,7 +853,7 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
         ring_hi_ = std::max<int64_t>(ring_hi_, pos0 + n);
         return true;
     }
-    // Alias idle `logits_` ([kDrafts * n_dvocab_] >= 1.73M floats) as a 64-row WMMA context scratch
+    // Alias idle `logits_` when large enough as a 64-row WMMA context scratch
     // (0 extra VRAM bytes) and enqueue all batches asynchronously with a single stream sync at the end.
     const size_t logits_cap = (size_t) kDrafts * (size_t) n_dvocab_;
     constexpr int kCtxBatch = 64;
@@ -761,11 +869,11 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
                 const int m = (int) std::min<int64_t>(kCtxBatch, n - r0);
                 const int32_t base_pos = (int32_t) (pos0 + r0);
                 kernels::df2_rope_table_inv_range(base_pos, m, rope_inv_, rt_b, cs_);
-                gemv_exl3(lin("fc"), taps + (size_t) r0 * (size_t) tap_n, fcy_b, m, cs_);
+                project(lin("fc"), taps + (size_t) r0 * (size_t) tap_n, fcy_b, m, cs_);
                 kernels::df2_rms(fcy_b, f32("hidden_norm.weight"), hctx_b, m, N_, eps_, cs_);
                 for (int l = 0; l < L_; ++l) {
                     const std::string p = "layers." + std::to_string(l) + ".";
-                    gemv_exl3_pair(lin(p + "self_attn.k_proj"), lin(p + "self_attn.v_proj"), hctx_b, kc_b, vc_b, m, cs_);
+                    project_pair(lin(p + "self_attn.k_proj"), lin(p + "self_attn.v_proj"), hctx_b, kc_b, vc_b, m, cs_);
                     kernels::df2_kv_ring_range(kc_b, vc_b, f32(p + "self_attn.k_norm.weight"), base_pos, rt_b,
                                                kring_[l], vring_[l], kRing, m, NKV_, eps_, cs_, tag_, epoch_);
                 }

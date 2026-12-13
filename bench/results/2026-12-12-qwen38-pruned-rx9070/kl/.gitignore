@@ -1,0 +1,8 @@
+/logits/
+/logs/
+/pilot/*.target
+/pilot/*.bf16
+/runtime/
+/control/*.bf16
+/control/*.ids
+/control/*.target

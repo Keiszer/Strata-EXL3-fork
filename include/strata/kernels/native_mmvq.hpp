@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 
 namespace strata::kernels {
 
@@ -100,6 +101,13 @@ void native_q5_0_mmvq(const void* weights, const void* x_q8_1, float* y,
 
 void native_q5_0_f32(const void* weights, const float* x, void* scratch_q8_1,
                       float* y, int n_in, int n_out, int ncols, void* stream);
+
+#if defined(STRATA_USE_HIP)
+/// Project selected rows of the shared Q8_0 head. The caller validates the
+/// n_out device row IDs against the full matrix before uploading them.
+void native_q8_0_mmvq_indexed(const void* weights, const void* x_q8_1, const int32_t* rows,
+                             float* y, int n_in, int n_out, int ncols, void* stream);
+#endif
 
 void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream);

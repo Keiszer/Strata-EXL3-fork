@@ -442,6 +442,7 @@ struct Doorbell {
     float* d_weights = nullptr;
     uint32_t* d_seq = nullptr;
     uint32_t* d_flag = nullptr;
+    bool ids_only = false;  ///< HIP token graph with GPU-resident expert inputs and outputs
 };
 
 /// Allocates the four mapped-pinned regions.  Returns the bytes, or 0 on failure.
@@ -491,6 +492,9 @@ bool layer_fused_gr();
 /// Plan v0.3 P3/P7: QSA attention by the split-K kernel reading the KV pools directly (default ON; `false` keeps
 /// the gather + one-block-per-head kernel).  Set before capture.
 void layer_set_fast_attn(bool enabled);
+#if defined(STRATA_USE_HIP)
+void layer_set_q8_half(bool enabled);
+#endif
 /// Plan v0.3 P3: doorbell payload + ring as one kernel, QSA step staging read by a kernel from mapped memory
 /// (default ON; `false` keeps the memcpy nodes).  Set before capture.
 void layer_set_publish_kernel(bool enabled);

@@ -509,6 +509,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
+  if(STRATA_ENABLE_HIP)
+    target_sources(strata_kernels PRIVATE src/kernels/cuda/dflash2_mxfp4.cu src/kernels/cuda/q8_half.cu)
+  endif()
   target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact strata_exl3_band8_store)
   target_link_libraries(strata_kernels PRIVATE ${_strata_gpu_blas_target})
   # ngram.cpp decodes EXL3 n-gram rows with the shared CPU codebook/row decoder (strata_kernels_cpu).
@@ -1466,6 +1469,18 @@ if(STRATA_ENABLE_HIP OR STRATA_ENABLE_CUDA)
   # test runs only when STRATA_DFLASH2_TEST_DIR names the downloaded drafter directory (a bare ctest on a
   # machine without the 518 MB checkpoint stays green; the target always builds).
   add_executable(dflash2_parity src/kernels/dflash2_parity.cpp)
+  if(STRATA_ENABLE_HIP)
+    add_executable(dflash2_mxfp4_test src/kernels/dflash2_mxfp4_test.cpp)
+    target_include_directories(dflash2_mxfp4_test PRIVATE ${_strata_gpu_include_directories} include)
+    target_link_libraries(dflash2_mxfp4_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME dflash2_mxfp4 COMMAND dflash2_mxfp4_test)
+    set_tests_properties(dflash2_mxfp4 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    add_executable(dflash2_vocab_test src/kernels/dflash2_vocab_test.cpp)
+    target_include_directories(dflash2_vocab_test PRIVATE ${_strata_gpu_include_directories} include)
+    target_link_libraries(dflash2_vocab_test PRIVATE strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
+    add_test(NAME dflash2_vocab COMMAND dflash2_vocab_test)
+    set_tests_properties(dflash2_vocab PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  endif()
   target_include_directories(dflash2_parity PRIVATE ${_strata_gpu_include_directories} include)
   target_link_libraries(dflash2_parity PRIVATE strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
   set(STRATA_DFLASH2_TEST_DIR "" CACHE PATH "The DFlash2 EXL3 drafter directory for the dflash2_parity test (empty: skip)")
@@ -1614,6 +1629,11 @@ if(STRATA_BUILD_TESTS AND (STRATA_ENABLE_HIP OR STRATA_ENABLE_CUDA))
   target_link_libraries(exl3_moe_multi_parity PRIVATE strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
   add_test(NAME exl3_moe_multi_parity COMMAND exl3_moe_multi_parity)
   set_tests_properties(exl3_moe_multi_parity PROPERTIES SKIP_RETURN_CODE 77)
+  if(STRATA_ENABLE_HIP)
+    add_test(NAME exl3_moe_k25_unpack COMMAND exl3_moe_multi_parity --k25)
+    set_tests_properties(exl3_moe_k25_unpack PROPERTIES SKIP_RETURN_CODE 77
+      ENVIRONMENT "STRATA_EXL3_RDNA=1;STRATA_EXL3_RDNA_NATIVE=1;STRATA_EXL3_FUSE=3;STRATA_EXL3_NATIVE_GROUPED=1;STRATA_EXL3_DUAL_GU=1;STRATA_EXL3_K25_UNPACK=1")
+  endif()
   # The STRATA_EXL3_WMMA_STG_PAD env=1-at-first-read proof needs a fresh process (the apply-once
   # flag is spent after the first call), so ctest drives it as a separate invocation with the env
   # set through cmake -E env - no process spawning inside the test binary (portable).
@@ -1644,6 +1664,15 @@ if(STRATA_BUILD_TESTS AND (STRATA_ENABLE_HIP OR STRATA_ENABLE_CUDA))
   target_link_libraries(exl3_verify_graph_test PRIVATE strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
   add_test(NAME exl3_verify_graph_test COMMAND exl3_verify_graph_test)
   set_tests_properties(exl3_verify_graph_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  if(STRATA_ENABLE_HIP)
+    add_test(NAME exl3_device_window COMMAND exl3_verify_graph_test --device-window)
+    add_test(NAME exl3_device_window_frequency COMMAND exl3_verify_graph_test --device-window)
+    set_tests_properties(exl3_device_window exl3_device_window_frequency PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120
+      ENVIRONMENT "STRATA_EXL3_GEMV_SPLIT=1;STRATA_EXL3_PRIMARY_MULTIROW=4;STRATA_EXL3_RDNA=1;STRATA_EXL3_FUSE=3;STRATA_EXL3_NATIVE_GROUPED=1;STRATA_EXL3_RDNA_NATIVE=1;STRATA_EXL3_SINGLETON_GROUPED=1;STRATA_EXL3_K25_UNPACK=1")
+    set_property(TEST exl3_device_window APPEND PROPERTY ENVIRONMENT "STRATA_EXL3_BALANCE_WINDOW=0")
+    set_property(TEST exl3_device_window_frequency APPEND PROPERTY ENVIRONMENT
+      "STRATA_EXL3_BALANCE_WINDOW=1" "STRATA_EXL3_CACHE_DECAY=0.9")
+  endif()
   add_executable(exl3_moe_window_bench src/kernels/exl3_moe_window_bench.cpp)
   target_include_directories(exl3_moe_window_bench PRIVATE ${_strata_gpu_include_directories} include)
   target_link_libraries(exl3_moe_window_bench PRIVATE strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})

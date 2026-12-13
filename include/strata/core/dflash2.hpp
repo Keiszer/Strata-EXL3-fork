@@ -12,6 +12,9 @@
 // selector stay checkpoint-native; the two raw F16 projections per layer and the selector's projection run
 // through the narrow direct F16 GEMV (kernels/dflash2.hpp, df2_f16_gemv).
 //
+// On RDNA4, the optional strata_dflash2_mxfp4_v1 checkpoint replaces the 36
+// trellises with packed E2M1 weights and uses row-scaled FP8 activations.
+//
 // The model (upstream's header comment, still the spec): a block drafter of 5 transformer layers of hidden
 // 2560 that reads the target's hidden states (the mean of the 4 hyper-connection streams after layers 5, 15,
 // 25, 35, 45) as context and, from the last accepted token plus 7 mask tokens, produces 7 draft tokens in one
@@ -22,7 +25,7 @@
 //   block      8 rows: embed(anchor), embed(mask) x 7; per layer
 //                rms -> dynamic 2-tap conv (prepare) -> q, k, v -> q/k norm + rope -> attention over the ring + the block's own keys
 //                -> o -> conv (finish) + residual -> rms -> conv (prepare) -> gate/up -> silu*up -> down -> conv (finish) + residual
-//   selector   final norm -> head over the whole vocabulary (rows 1..7) -> top-16 -> walk
+//   selector   final norm -> head over the draft vocabulary (rows 1..7) -> top-16 -> walk
 //
 // The ring holds only COMMITTED rows (an accepted window row's taps arrive after the verify window), and the
 // block's keys stay outside it, so a rejected draft leaves nothing to roll back in the drafter (the TARGET's
@@ -33,14 +36,14 @@
 // SLIM FIRST CUT (deliberate omissions against upstream): no ring log (begin_request keeps upstream's
 // pre-log rule - a conversation that resumes on a prefix the ring does not cover starts the ring over; the
 // drafts are then poor, never wrong, until the window refills), no deferred context, no --batch slots, no
-// layer split, no draft-vocabulary subset (the head runs whole-vocabulary in whichever form the target
-// already holds it).
+// layer split. HIP can project a token subset directly from the target Q8_0 head.
 #pragma once
 #include <cstdlib>
 
 #include "strata/core/session.hpp"
 
 #include <cuda_runtime.h>
+#include "strata/kernels/dflash2_mxfp4.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -73,7 +76,7 @@ public:
     /// Binds the target's embedding table and OUTPUT HEAD exactly as the engine already holds them - never a
     /// copy, never a different form: `head` loaded means the Q8_0-requantized native head (native_mmvq); a
     /// null `head` with an EXL3 `output.weight` in `wt` means the trellis head (the direct EXL3 GEMV, the
-    /// STRATA_EXL3_DENSE=exl3 arm).  Whole vocabulary; no draft-vocabulary subset in this first cut.
+    /// STRATA_EXL3_DENSE=exl3 arm).  STRATA_DF2_VOCAB optionally selects draft rows on HIP.
     bool bind(const WeightTable& wt, const NativeHead* head, std::string& err);
 
     /// A new request: the ring is empty again (the history's longest common prefix with ids[0, resume) that
@@ -110,7 +113,7 @@ public:
     void set_max_drafts(int n);
 
     uint64_t vram_bytes() const { return vram_; }
-    int64_t n_draft_vocab() const { return n_dvocab_; }   ///< the head's rows the top-k walks (the whole vocabulary)
+    int64_t n_draft_vocab() const { return n_dvocab_; }   ///< the number of head rows the draft top-k walks
     int n_embd() const { return N_; }
     int mask_token() const { return mask_token_; }
     const std::vector<int>& tap_layers() const { return taps_; }
@@ -118,7 +121,8 @@ public:
     int64_t rounds = 0;
 
 private:
-    struct Linear {                       ///< one EXL3 group (the checkpoint's .trellis/.suh/.svh/.mul1)
+    struct Linear {
+        kernels::Df2MxWeight mx;
         const uint16_t* trellis = nullptr;
         const uint16_t* suh = nullptr;
         const uint16_t* svh = nullptr;
@@ -131,9 +135,9 @@ private:
     const Linear& lin(const std::string& name) const;
     const float* f32(const std::string& name) const;
     const Raw16& raw16(const std::string& name) const;
-    /// y[rows][n_out] = mat . x[rows][n_in]: the EXL3 trellis GEMV (rows <= 64) on this drafter's slot.
-    void gemv_exl3(const Linear& m, const float* x, float* y, int rows, cudaStream_t cs);
-    void gemv_exl3_pair(const Linear& a, const Linear& b, const float* x, float* ya, float* yb, int rows,
+    /// y[rows][n_out] = mat . x[rows][n_in]: the selected checkpoint backend.
+    void project(const Linear& m, const float* x, float* y, int rows, cudaStream_t cs);
+    void project_pair(const Linear& a, const Linear& b, const float* x, float* ya, float* yb, int rows,
                         cudaStream_t cs, bool fuse_swiglu = false);
     /// The whole forward after `bound_`: the context update (record_context) and the block (record_block).
     bool record_context(const float* taps, int n, cudaStream_t cs, std::string& err);
@@ -149,7 +153,9 @@ private:
     uint64_t vram_ = 0;
     uint8_t* blob_ = nullptr;             ///< one arena for every widened (f32) tensor and the raw F16 tensors
     uint64_t blob_bytes_ = 0;
-    std::vector<Linear> linears_;         ///< the 36 EXL3 groups, name -> (see names_)
+    bool mxfp4_ = false;
+    float* mx_scratch_ = nullptr;
+    std::vector<Linear> linears_;         ///< 36 projection groups, indexed by names_
     std::vector<std::string> names_;
     std::vector<int> lin_bits_;           ///< per linear: the trellis bitrate K (integer; validated at load)
     std::vector<Raw16> raws_;             ///< raw F16 tensors and the widened f32 tensors (rows = elements, cols = 1)
@@ -167,6 +173,7 @@ private:
     const void* head_exl3_ = nullptr;     ///< the target's EXL3 lm_head Exl3Mat (STRATA_EXL3_DENSE=exl3), or null
     int head_exl3_slot_ = 2;              ///< the EXL3 dense-GEMV stream slot this drafter owns (see src/kernels/cuda/exl3.cu)
     int64_t n_dvocab_ = 0;
+    int32_t* draft_ids_ = nullptr;   ///< compact row to target token ID, null for the full head
 
     // device buffers (upstream's, minus the quantization planes and the ring log)
     int32_t* d_meta_ = nullptr;           ///< [0..7] context positions, [8..15] block positions, [16] anchor token, [17] anchor position, [18] epoch, [24..31] block tokens

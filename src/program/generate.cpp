@@ -53,6 +53,7 @@
 #include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_gdn.hpp"
+#include "strata/kernels/q8_half.hpp"
 #include "strata/kernels/native_router.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
@@ -682,6 +683,7 @@ struct Options {
     /// Plan v0.3 P6: a draft enters the verify window only while every draft before it (and itself) has at least
     /// this probability under the draft layer; 0 = always --spec-1 drafts.
     double spec_min_p = 0.0;
+    double draft_conf = -1.0;  // Explicit DFlash2 prefix cutoff, -1 keeps the existing window policy.
     /// Stop when the model emits an end-of-turn token (<|endoftext|> 248044, <|im_end|> 248046, or --eos-ids).
     bool stop_eos = false;
     std::vector<int64_t> eos_ids = {248044, 248046};
@@ -762,7 +764,7 @@ struct Options {
     std::string mtp_q4;   ///< "" (off), all, proj (the projections only) or head (the draft head only)
     /// --mtp-draft-vocab FILE (opt-in): the draft head's token subset from FILE instead of <mtp>/draft_vocab.bin
     std::string mtp_draft_vocab;
-    /// --draft dflash2 (opt-in): the DFlash2 block drafter (a compressed EXL3 checkpoint, docs/EXL3.md)
+    /// --draft dflash2 (opt-in): the DFlash2 block drafter (EXL3 or RDNA4 MXFP4, docs/EXL3.md)
     /// drafts instead of the MTP layer, which is NOT loaded - o.mtp is cleared before any MTP cost site
     /// runs, so an inherited --mtp or --batch-mtp is inert (and refused where it would matter).  The
     /// drafter shares the target's already-resident embedding and output head (the Q8_0 native head, or
@@ -890,7 +892,7 @@ void usage() {
                  "  --batch-mtp          --batch (opt-in, needs --mtp and --spec): each slot also verifies one MTP proposal per\n"
                  "                       window (STRATA_BATCH_MTP=1 does the same); works on one GPU and on a layer split (the\n"
                  "                       slot drafters sit on the last stage's GPU; not with --batch-groups); needs VRAM per slot\n"
-                 "  --draft dflash2      opt-in: the DFlash2 block drafter (a compressed EXL3 checkpoint) drafts instead of\n"
+                 "  --draft dflash2      opt-in: the DFlash2 block drafter (EXL3 or RDNA4 MXFP4) drafts instead of\n"
                  "                       the MTP layer, which is NOT loaded (an inherited --mtp is inert).  Needs --draft-model\n"
                  "                       DIR, --spec 2..8, no batch/layer-split/lookup-chain (refused otherwise); the Qwen\n"
                  "                       expert-peer tier works (--peer-device; the drafter stays on the primary GPU);\n"
@@ -919,6 +921,8 @@ void usage() {
                  "                       writes 4; --suffix-draft lets it grow by 2, up to 8, where a repeat is likely)\n"
                  "  --spec-min-p P       how sure the draft layer must be to extend a verify window by another guess\n"
                  "                       (setup writes 0.5; --calibrate measures it on this PC, see docs/DETAILS.md)\n"
+                 "  --draft-conf P       DFlash2 cumulative prefix confidence, 0..1 (0 uses the full window).\n"
+                 "                       Overrides DFlash2 window environment settings when given.\n"
                  "  --lookup-chain K     opt-in: after the MTP's drafts, add up to K prompt-lookup drafts that continue\n"
                  "                       them (the window grows to at most 8; default 0 = off)\n"
                  "  --lookup-chain-min M  the shortest context match --lookup-chain extends on (default 3)\n"
@@ -1521,6 +1525,29 @@ void configure_exl3_all_resident_graph(strata::core::VerifyHits& vh,
                            float* parts_out, void* st) {
         static_cast<Stream*>(p)->launch_all_resident_graph(l, xm, ids, n_tok, k_top, parts_out, st);
     };
+}
+
+#if defined(STRATA_USE_HIP)
+strata::core::DeviceExpertPool exl3_device_pool(Exl3Drive& drive, int k) {
+    auto* stream = drive.stream;
+    if (!stream || drive.peer || drive.cpu || drive.cpu_hybrid_groups || drive.peer_adapt || drive.routing ||
+        !stream->window_complement_device_ready(strata::kernels::kVerifyMaxT, k)) return {};
+    return {stream, [](void* p, int layer, const float* x, const int32_t* ids, int n, int top, float* out) {
+        return static_cast<strata::kernels::Exl3ExpertStream*>(p)->run_window_device(layer, x, ids, n, top, out);
+    }};
+}
+#endif
+
+void configure_exl3_device_pool(strata::core::VerifyHits& vh, Exl3Drive& drive, int k) {
+#if defined(STRATA_USE_HIP)
+    if (!strata::core::exl3_flag("STRATA_EXL3_VERIFY_DEVICE", nullptr, false)) return;
+    if (vh.external_experts && !vh.external_graph.user && !vh.exl3_ar.user && !vh.peer_p2p.user)
+        vh.device_pool = exl3_device_pool(drive, k);
+    std::fprintf(stderr, "strata: EXL3 device verification %s\n",
+                 vh.device_pool ? "enabled" : "unavailable, keeping existing dispatch");
+#else
+    (void) vh; (void) drive; (void) k;
+#endif
 }
 
 void configure_exl3_peer_p2p(strata::core::VerifyHits& vh, Exl3Drive& drive, int n_layers) {
@@ -3010,6 +3037,15 @@ int main(int argc, char** argv) {
         else if (a == "--adapt-min-gain") o.adapt_min_gain = (float) std::atof(next("--adapt-min-gain"));
         else if (a == "--adapt-async") o.adapt_async = std::atoi(next("--adapt-async")) != 0 ? 1 : 0;
         else if (a == "--spec-min-p") o.spec_min_p = std::atof(next("--spec-min-p"));
+        else if (a == "--draft-conf") {
+            const char* value = next("--draft-conf");
+            char* end = nullptr;
+            o.draft_conf = std::strtod(value, &end);
+            if (end == value || *end || !(o.draft_conf >= 0.0 && o.draft_conf <= 1.0)) {
+                std::fprintf(stderr, "strata generate: --draft-conf needs a number in [0,1]\n");
+                return 2;
+            }
+        }
         else if (a == "--stop-eos") o.stop_eos = true;
         else if (a == "--spec-split") o.spec_split = true;
         else if (a == "--layer-split") o.layer_split = next("--layer-split");
@@ -3208,13 +3244,17 @@ int main(int argc, char** argv) {
     // apply.  A raw engine invocation must not reach an unvalidated arm (a non-EXL3 target) that
     // the launcher and docs/EXL3.md say is refused; the Qwen expert-peer tier IS supported.
     const bool use_df2 = o.draft == "dflash2";
+    if (o.draft_conf >= 0 && !use_df2) {
+        std::fprintf(stderr, "strata generate: --draft-conf requires --draft dflash2\n");
+        return 2;
+    }
     if (o.draft != "dflash2" && !o.draft.empty() && o.draft != "mtp") {
         std::fprintf(stderr, "strata generate: --draft takes dflash2 or mtp (got '%s')\n", o.draft.c_str());
         return 2;
     }
     if (use_df2) {
         if (o.draft_model.empty() || o.spec < 2 || o.spec > 8) {
-            std::fprintf(stderr, "strata generate: --draft dflash2 needs --draft-model DIR (the compressed EXL3 "
+            std::fprintf(stderr, "strata generate: --draft dflash2 needs --draft-model DIR (the EXL3 or RDNA4 MXFP4 "
                                  "drafter, docs/EXL3.md) and --spec T with 2 <= T <= 8 (the verify window's rows)\n");
             return 2;
         }
@@ -3245,8 +3285,8 @@ int main(int argc, char** argv) {
         o.mtp_draft_vocab.clear();
         o.batch_mtp = false;
         if (o.spec_min_p > 0.0)
-            std::fprintf(stderr, "strata generate: --draft dflash2: --spec-min-p is an MTP-drafter mechanism and is "
-                                 "ignored here (the window is --spec as given)\n");
+            std::fprintf(stderr, "strata generate: --draft dflash2 ignores MTP's --spec-min-p. "
+                                 "Use --draft-conf for cumulative prefix confidence.\n");
     }
     if (!o.exl3_dir.empty()) {
         strata::core::apply_exl3_defaults();
@@ -4027,6 +4067,15 @@ int main(int argc, char** argv) {
     // pruned variant (GSQ-RCO Coder, fewer than 512 experts) differs from
     strata::core::ModelGeometry g;
     int64_t K = g.n_expert_used;
+    // THE EXL3 PATH RESOLVES ITS EXPERT COUNT HERE, for the same reason the GGUF path does it in the
+    // native_preset branch below: n_expert and top-k are RUN-TIME sizes, and a pruned variant
+    // (GSQ-RCO Coder) ships fewer experts than the compiled 512x10. The router GEMV, the MoE buffer
+    // sizes and the top-k all key off g.n_expert / K, so leaving this at the compiled default makes
+    // the router scan 512 logits out of a 256-row weight and route to expert ids that do not exist.
+    // The EXL3 model directory has no GGUF metadata, so the counts come from its config.json.
+    if (!o.exl3_dir.empty()) {
+        if (strata::core::exl3_geometry_from_config(o.exl3_dir, g)) K = g.n_expert_used;
+    }
     // THE ROPE CONFIG RESOLVES HERE, BEFORE ANY WEIGHT MOVES - the CLI and the model file have both spoken,
     // and `session_init` below builds the rope table from it and captures the kernels reading its constants
     // (rope_scaling.hpp); the only hard constraint is "set before that", and dying on a bad rope key beats
@@ -4369,6 +4418,19 @@ int main(int argc, char** argv) {
     strata::kernels::gr_set_native_mmvf(o.gr_native_mmvf);
     // Plan v0.3 P3: the fused hyper-connection read rides the native (FP32-activation) contract; the per-stage
     // and dump measurements need the unfused layout of R, so they keep the old kernels.
+#if defined(STRATA_USE_HIP)
+    const bool half_input = strata::core::exl3_flag("STRATA_EXL3_Q8_FP16", nullptr, false);
+    if (half_input) {
+        const char* file = std::getenv("STRATA_EXL3_DENSE_Q8_FILE");
+        if (!file || !*file || o.exl3_dir.empty() || multi_gpu || o.serve || o.batch || o.spec ||
+            o.prefill_chunk || o.prefill_auto || !strata::kernels::q8_half_available(0)) {
+            std::fprintf(stderr, "STRATA_EXL3_Q8_FP16 requires direct Q8_0, plain CLI decode and one RDNA4 GPU\n");
+            return 2;
+        }
+        std::fprintf(stderr, "strata: Q8_0 x FP16 attention projections and output head enabled\n");
+    }
+    strata::core::layer_set_q8_half(half_input);
+#endif
     strata::core::layer_set_fast_attn(!o.no_fast_attn);
     strata::core::layer_set_publish_kernel(!o.no_publish_kernel);
     strata::core::layer_set_fused_gdn(!o.no_fused_gdn);
@@ -7276,7 +7338,20 @@ int main(int argc, char** argv) {
             }
             return reserve;
         };
-        if (!multi_gpu && stages.empty() &&
+        const bool pinned_arena = strata::core::exl3_flag("STRATA_EXL3_PINNED_ARENA", nullptr, false);
+        if (pinned_arena) {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+            const char* mode = std::getenv("STRATA_EXL3_RESIDENT");
+            if (!mode || std::strcmp(mode, "all") != 0) {
+                std::fprintf(stderr, "strata generate: STRATA_EXL3_PINNED_ARENA requires STRATA_EXL3_RESIDENT=all\n");
+                return 2;
+            }
+#else
+            std::fprintf(stderr, "strata generate: STRATA_EXL3_PINNED_ARENA requires Linux HIP\n");
+            return 2;
+#endif
+        }
+        if (!pinned_arena && !multi_gpu && stages.empty() &&
             (exl3_slots < 0 || exl3_slots >= g.n_expert) &&
             !strata::core::exl3_flag("STRATA_EXL3_FORCE_RESIDENT", nullptr, false)) {
             try {
@@ -7656,12 +7731,38 @@ int main(int argc, char** argv) {
                                          "follows its fill\n");
                 } else {
                 auto options = strata::kernels::exl3_resident_host_options(exl3_resident->required_bytes({}));
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+                // Allocate the full backing through HIP, without registering pageable
+                // user pointers on XNACK-off cards. Never silently fall back to mmap.
+                if (pinned_arena) {
+                    options.gpu_register_note = "hipHostMalloc full arena";
+                    options.allocate_pinned = [](size_t bytes) {
+                        int dev = 0;
+                        uint64_t total = 0, used = 0;
+                        constexpr uint64_t reserve = 4ull << 30;
+                        if (cudaGetDevice(&dev) != cudaSuccess ||
+                            !strata::kernels::detail::query_amdgpu_gtt_bytes(dev, total, used) ||
+                            used >= total || total - used < reserve || bytes > total - used - reserve)
+                            throw std::runtime_error("resident EXL3: cannot verify enough free GTT for pinned arena + 4 GiB reserve");
+                        void* ptr = nullptr;
+                        const auto rc = hipHostMalloc(&ptr, bytes, hipHostMallocDefault);
+                        if (rc != hipSuccess)
+                            throw std::runtime_error(std::string("resident EXL3: hipHostMalloc: ") + hipGetErrorString(rc));
+                        return std::shared_ptr<uint8_t>(static_cast<uint8_t*>(ptr),
+                            [](uint8_t* p) { (void) hipHostFree(p); });
+                    };
+                }
+#endif
                 const int load_thr = options.load_threads;
                 options.progress = [](size_t done,size_t total) {
                     std::fprintf(stderr,"strata generate: resident EXL3 load %zu/%zu experts\n",done,total);
                 };
                 const auto res_t0 = std::chrono::steady_clock::now();
                 exl3_resident->activate({},std::move(options));
+                if (pinned_arena && (exl3_resident->has_gpu_only() ||
+                    exl3_resident->gpu_registered_bytes() != exl3_resident->required_bytes({}) ||
+                    exl3_resident->stats().resident_bytes != exl3_resident->gpu_registered_bytes()))
+                    throw std::runtime_error("resident EXL3: incomplete pinned expert arena");
                 const double res_s = std::chrono::duration<double>(
                     std::chrono::steady_clock::now() - res_t0).count();
                 const double gib = exl3_resident->stats().locked_bytes / 1073741824.0;
@@ -7755,10 +7856,18 @@ int main(int argc, char** argv) {
                 (int) o.prefill_chunk);
             for (int64_t l = stage->lb; l < stage->le; ++l) exl3_drive.layers[(size_t) l] = stage->exl3_stream.get();
         }
-        std::fprintf(stderr, "strata generate: EXL3 expert stream ready (%d slots/layer, %.2f GiB device; "
+        if (pinned_arena) {
+            std::fprintf(stderr, "strata generate: EXL3 expert stream ready (%d slots/layer, %.2f GiB device; "
+                                 "%lld experts retained in %.2f GiB pinned RAM)\n",
+                         exl3_stream->slots_per_layer(), (double) exl3_stream->bytes() / (1ull << 30),
+                         (long long) (g.n_layers * g.n_expert),
+                         (double) exl3_resident->gpu_registered_bytes() / (1ull << 30));
+        } else {
+            std::fprintf(stderr, "strata generate: EXL3 expert stream ready (%d slots/layer, %.2f GiB device; "
                              "%d host slots/layer, %.2f GiB RAM)\n",
                      exl3_stream->slots_per_layer(), (double) exl3_stream->bytes() / (double) (1ull << 30),
                      exl3_stream->ram_slots_per_layer(), (double) exl3_stream->ram_bytes() / (double) (1ull << 30));
+        }
         // ---- --expert-profile on the EXL3 cache (the GGUF R4.2e fill, same profile.bin and the same
         // read_expert_profile file): each layer's hottest pairs land in its free slots now, instead of
         // admitting on first use.  Initial state only - the LRU keeps adapting afterwards (A/B #6
@@ -8416,6 +8525,15 @@ int main(int argc, char** argv) {
         drive.routing = routing;
         exl3_drive.routing = routing;
     }
+#if defined(STRATA_USE_HIP)
+    if (exl3_stream && strata::core::exl3_flag("STRATA_EXL3_BALANCE", nullptr, false)) {
+        const bool solo = split_devs.empty() && !exl3_drive.peer && !exl3_drive.cpu && !exl3_drive.peer_adapt &&
+            !o.batch && !o.spec_split && !o.pipeline_windows && !o.prefill_auto && o.prefill_chunk <= 0 &&
+            !strata::core::exl3_flag("STRATA_EXL3_VERIFY_HITS", nullptr, false);
+        const bool enabled = solo && exl3_stream->enable_layer_balance((int) ss.k);
+        std::fprintf(stderr, "strata: EXL3 layer balance %s\n", enabled ? "enabled" : "unavailable, keeping fixed slots");
+    }
+#endif
     strata::core::PoolFn pool_fn = !o.exl3_dir.empty() ? &drive_exl3_pool : (o.no_pool ? nullptr : &drive_pool);
     // The hit hook rides the same switch as the pool: with no pool there is no `parts` staging to
     // write into, and a hit path with nowhere to write is a wrong token rather than an error.
@@ -8964,6 +9082,15 @@ int main(int argc, char** argv) {
     }
     if (!o.no_capture && !o.no_token_graph && layer_dump == nullptr && half_dump == nullptr &&
         (hit_fn == nullptr || thits.on()) && !native_pack && !multi_gpu) {   // a split's token graph cannot span stages
+#if defined(STRATA_USE_HIP)
+        if (exl3_stream && !o.no_pool && !thits.on() && split_devs.empty() && !o.batch && !o.spec_split &&
+            strata::core::exl3_flag("STRATA_EXL3_TOKEN_DEVICE", nullptr, false) &&
+            !strata::core::exl3_flag("STRATA_EXL3_VERIFY_HITS", nullptr, false)) {
+            tgraph.device_pool = exl3_device_pool(exl3_drive, (int) ss.k);
+            std::fprintf(stderr, "strata: EXL3 device token graph %s\n",
+                         tgraph.device_pool ? "enabled" : "unavailable, keeping existing dispatch");
+        }
+#endif
         if (!strata::core::session_capture_token(wt, g, ss, d_parts, loop_scratch.y_miss, loop_scratch.parts_bytes,
                                                  tgraph, err, thits.on() ? &thits : nullptr)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
@@ -10933,6 +11060,8 @@ int main(int argc, char** argv) {
             configure_exl3_peer_p2p(vh, exl3_drive, (int) g.n_layers);
             configure_exl3_all_resident_graph(vh, exl3_stream.get(), exl3_drive,
                                               strata::kernels::kVerifyMaxT, (int) ss.k);
+            if (!o.spec_split && o.batch == 0 && !remote_opt)
+                configure_exl3_device_pool(vh, exl3_drive, (int) ss.k);
         }
         vh.d_res = thits.d_res;
         // STRATA_ROUTE_RESIDENT_MTP=1 (EXPERIMENTAL, with STRATA_ROUTE_RESIDENT=<margin>; changes the output): the MTP
@@ -16116,13 +16245,22 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata pipeline calibration (p_on decile: on/scored):%s\n", cal.c_str());
                 }
             }
+            const bool confidence_df2 = use_df2 && o.draft_conf < 0 && S_mtp == 6 &&
+                strata::core::exl3_flag("STRATA_DF2_CONFIDENCE_WINDOW", nullptr, false);
+            const bool adapt_min_p = confidence_df2 &&
+                strata::core::exl3_flag("STRATA_DF2_ADAPT_MIN_P", nullptr, false);
+            strata::spec::Df2Acceptance df2_acceptance;
             while (!pl_ran && !cancelled && produced_n < max_new) {
                 int T = (use_mtp || use_df2) ? S_mtp : 1;   // a drafter (MTP or DFlash2) widens the window; no drafter: one token a round unless a lookup draft fires
                 if (use_mtp && req_spec_min_p > 0.0) {
                     T = 1;
                     while (T < S_mtp && dprob[(size_t) T - 1] >= (float) req_spec_min_p) ++T;
                 }
-                if (use_df2 && !first_window && S_mtp > 2) {
+                if (use_df2 && o.draft_conf >= 0 && !first_window) {
+                    T = strata::spec::df2_prefix_window(dprob.data(), S_mtp, o.draft_conf);
+                } else if (confidence_df2 && !first_window) {
+                    T = strata::spec::df2_confidence_window(dprob.data(), df2_acceptance.min_p());
+                } else if (use_df2 && !first_window && S_mtp > 2) {
                     static const float df2_min_p = [] {
                         const char* e = std::getenv("STRATA_DF2_MIN_P");
                         return (e && e[0] != '\0') ? (float) std::atof(e) : 0.0f;
@@ -16247,6 +16385,7 @@ int main(int argc, char** argv) {
                 }
                 int a = 0;
                 while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+                if (adapt_min_p && !first_window && !from_sfx) df2_acceptance.observe(T, a);
                 if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
                 if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
                 if (!from_sfx && !first_window)
@@ -17156,6 +17295,8 @@ int main(int argc, char** argv) {
         configure_exl3_peer_p2p(vh, exl3_drive, (int) g.n_layers);
         configure_exl3_all_resident_graph(vh, exl3_stream.get(), exl3_drive,
                                           strata::kernels::kVerifyMaxT, (int) ss.k);
+        if (!o.spec_split && o.batch == 0 && split_devs.empty() && o.pipeline_windows <= 0)
+            configure_exl3_device_pool(vh, exl3_drive, (int) ss.k);
         vh.d_res = thits.d_res;
         vh.h_res = host_res.empty() ? nullptr : host_res.data();
         vh.cache_base = thits.cache_base;
@@ -17355,6 +17496,18 @@ int main(int argc, char** argv) {
         std::vector<float> hash_rows;
         std::vector<int64_t> accepted_hist((size_t) o.spec, 0);
         int64_t rounds = 0, drafts_total = 0, drafts_ok = 0, corrupt_counter = 0;
+        // Compare the same three-draft prefix at both sizes. Counting all
+        // accepted drafts would make a shorter window look better by design.
+        // Keep the six-row drafter graph and verify a prefix of its outputs.
+        const bool adaptive_df2 = use_df2 && o.draft_conf < 0 && o.spec == 6 &&
+            strata::core::exl3_flag("STRATA_DF2_ADAPT_WINDOW", nullptr, false);
+        const bool confidence_df2 = use_df2 && o.draft_conf < 0 && o.spec == 6 && !adaptive_df2 &&
+            strata::core::exl3_flag("STRATA_DF2_CONFIDENCE_WINDOW", nullptr, false);
+        const bool adapt_min_p = confidence_df2 &&
+            strata::core::exl3_flag("STRATA_DF2_ADAPT_MIN_P", nullptr, false);
+        strata::spec::Df2Acceptance df2_acceptance;
+        double prefix_accept = 0.5;
+        int df2_window = o.spec;
         const int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec;
         if (use_mtp && S_mtp < o.spec) mtp.set_max_drafts(S_mtp - 1);
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
@@ -17378,7 +17531,13 @@ int main(int argc, char** argv) {
         const int64_t misses0 = drive.d.multi_misses, entries0 = drive.d.multi_entries;
         while ((int64_t) produced.size() < max_new) {
             const Clock::time_point t0 = Clock::now();
-            int T = S_mtp;
+            int T = adaptive_df2 ? df2_window : S_mtp;
+            // With token-by-token prompt processing the first output is ready,
+            // but no DFlash2 call has populated drafts yet. Verify the anchor alone.
+            if (use_df2 && o.draft_conf >= 0)
+                T = rounds == 0 ? 1 : strata::spec::df2_prefix_window(dprob.data(), S_mtp, o.draft_conf);
+            else if (confidence_df2)
+                T = rounds == 0 ? 1 : strata::spec::df2_confidence_window(dprob.data(), df2_acceptance.min_p());
             if (use_mtp && o.spec_min_p > 0.0) {
                 T = 1;
                 while (T < S_mtp && dprob[(size_t) T - 1] >= (float) o.spec_min_p) ++T;
@@ -17500,6 +17659,13 @@ int main(int argc, char** argv) {
             }
             if (use_df2) df2.note_rows(window.data(), a + 1, p);   // the committed rows, for the next request's lineage
             ++rounds;
+            if (adapt_min_p) df2_acceptance.observe(T, a);
+            if (adaptive_df2 && T >= 4) {
+                prefix_accept += ((a >= 3 ? 1.0 : 0.0) - prefix_accept) / 8.0;
+                // Hysteresis avoids switching at every borderline round.
+                if (rounds >= 6 && prefix_accept < 0.45) df2_window = 4;
+                if (prefix_accept > 0.65) df2_window = 6;
+            }
             drafts_total += T - 1;
             drafts_ok += a;
             ++accepted_hist[(size_t) a];
@@ -17551,10 +17717,16 @@ int main(int argc, char** argv) {
         if (!follow.empty())
             std::printf("%-24s %lld of %lld emitted tokens differ from the argmax\n", "follow",
                         (long long) follow_differ, (long long) follow_emitted);
-        if (o.spec_min_p > 0.0) {
+        if (adaptive_df2 || confidence_df2 || o.draft_conf >= 0 || o.spec_min_p > 0.0) {
             std::printf("%-24s", "window sizes");
             for (size_t i = 1; i < window_hist.size(); ++i) std::printf(" T%zu:%lld", i, (long long) window_hist[i]);
-            std::printf("  (min draft probability %.2f)\n", o.spec_min_p);
+            if (o.draft_conf >= 0) std::printf("  (DFlash2 prefix confidence %g)\n", o.draft_conf);
+            else if (confidence_df2) std::printf("  (DFlash2 confidence)\n");
+            else if (adaptive_df2) std::printf("  (adaptive DFlash2)\n");
+            else std::printf("  (min draft probability %.2f)\n", o.spec_min_p);
+            if (adapt_min_p)
+                std::printf("%-24s raised from 0.20 to 0.30 for %d of %d draft windows\n", "DFlash2 cutoff",
+                            df2_acceptance.raised_rounds(), df2_acceptance.rounds());
         }
         if (o.suffix_draft > 0)
             std::printf("%-24s %lld windows, drafts accepted %lld of %lld\n", "suffix drafts", (long long) sfx_windows,
@@ -17746,7 +17918,7 @@ int main(int argc, char** argv) {
             std::printf("%-24s   wait-park %.3f  drain %.3f  re-park %.3f  ms/token\n",
                         "  pool phases", wp / per, dr / per, rp / per);
         }
-        std::printf("%-24s %lld blobs read\n", "  expert blobs", (long long) srcp->reads());
+        if (srcp) std::printf("%-24s %lld blobs read\n", "  expert blobs", (long long) srcp->reads());
         for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0)
             std::printf("  CUDA%d experts           %lld routed entries computed\n",
                         r + 1, (long long) remote_experts[(size_t) r].computed());

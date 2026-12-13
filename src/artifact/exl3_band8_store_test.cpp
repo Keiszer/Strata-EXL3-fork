@@ -720,6 +720,41 @@ int main(int argc, char** argv) {
             CHECK(saw_nonzero_before_lock && ram_pop->gpu_registered_bytes() == ram_pop->stats().virtual_bytes,
                   "lock() runs only after physical expert pages are populated");
         }
+        {
+            auto owned = opt;
+            owned.fast_coalesced_load = true;
+            owned.load_threads = 2;
+            owned.max_gpu_register_bytes = 0; // no userptr registrations
+            std::weak_ptr<uint8_t> allocation;
+            owned.allocate_pinned = [&](size_t bytes) {
+                std::shared_ptr<uint8_t> p(new uint8_t[bytes], std::default_delete<uint8_t[]>());
+                allocation = p;
+                return p;
+            };
+            {
+                auto ram = strata::Exl3ResidentBacking::create(fx.dir.string(), resident_groups, store);
+                Exl3Model model(fx.dir.string(), ram);
+                CHECK_THROW(ram->activate({{0,0}}, owned), "full-arena");
+                ram->activate({}, owned);
+                const auto bytes = ram->required_bytes({});
+                CHECK(!allocation.expired() && ram->gpu_registered_bytes() == bytes &&
+                      ram->stats().resident_bytes == bytes && !ram->has_gpu_only() && locked == 0,
+                      "single owned allocation covers all experts without userptr registration");
+                CHECK(ram->direct_dma_pinned(allocation.lock().get(), bytes),
+                      "DMA range covers both ends of the owned allocation");
+                for (const auto& group : resident_groups) {
+                    const auto mat = model.linear(group.projections[0]);
+                    CHECK(ram->direct_dma_pinned(mat.trellis, mat.words() * sizeof(uint16_t)),
+                          "each expert points into the pinned allocation");
+                }
+                CHECK_THROW(ram->release_to_gpu(0,0), "per-expert drop");
+            }
+            CHECK(allocation.expired(), "allocator releases the full arena at teardown");
+            owned.allocate_pinned = [](size_t) { return std::shared_ptr<uint8_t>{}; };
+            auto fail = strata::Exl3ResidentBacking::create(fx.dir.string(), resident_groups, store);
+            CHECK_THROW(fail->activate({}, owned), "pinned allocation failed");
+            CHECK(!fail->active(), "failed pinning cannot fall back to pageable RAM");
+        }
         CHECK(locked == 0,"eligibility cases leave no locks outstanding");
     }
     {

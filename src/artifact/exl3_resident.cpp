@@ -50,6 +50,7 @@ struct Exl3ResidentBacking::Impl {
     Exl3ResidentRepack repack = Exl3ResidentRepack::None;
     size_t swz2_planes = 0, swz2_experts = 0;   // planes / whole experts converted to Avx2Swz2
     uint8_t* base = nullptr;
+    std::shared_ptr<uint8_t> pinned;
     size_t bytes = 0;
     size_t mapped_bytes = 0;
     bool active = false;
@@ -90,7 +91,7 @@ struct Exl3ResidentBacking::Impl {
         e.locked = true;
     }
     void drop(Expert& e) {
-        if (!bulk_locks.empty() || !mlock_chunks.empty())
+        if (pinned || !bulk_locks.empty() || !mlock_chunks.empty())
             throw std::runtime_error("resident EXL3: per-expert drop unsupported on bulk-locked full arena");
         immutable_all = false;   // an exchange mutation: direct DMA is disarmed from here on
         if (e.gpu_pinned) {
@@ -115,7 +116,7 @@ struct Exl3ResidentBacking::Impl {
 Exl3ResidentBacking::Exl3ResidentBacking() : impl_(new Impl) {}
 Exl3ResidentBacking::~Exl3ResidentBacking() {
     auto& m = *impl_;
-    if (m.base) {
+    if (m.base && !m.pinned) {
         if (!m.bulk_locks.empty()) {
             for (const auto& [off, len] : m.bulk_locks) m.options.unlock(m.base + off, len);
         } else {
@@ -309,7 +310,14 @@ void Exl3ResidentBacking::activate(const std::vector<std::pair<int,int>>& gpu, O
     constexpr size_t kHugeAlign = 2u << 20;
     size_t map_len = m.bytes;
     void* base = MAP_FAILED;
-    if (m.bytes > 0 && m.bytes <= SIZE_MAX - (kHugeAlign + 4096)) {
+    if (m.options.allocate_pinned) {
+        if (!gpu.empty() || !m.options.fast_coalesced_load || m.options.load_threads < 2)
+            throw std::runtime_error("resident EXL3: pinned allocation needs the parallel full-arena loader");
+        m.source.reset();
+        m.pinned = m.options.allocate_pinned(m.bytes);
+        if (!m.pinned) throw std::runtime_error("resident EXL3: pinned allocation failed");
+        base = m.pinned.get();
+    } else if (m.bytes > 0 && m.bytes <= SIZE_MAX - (kHugeAlign + 4096)) {
         const size_t aligned_len = round_page(m.bytes);
         const size_t padded = aligned_len + kHugeAlign;
         void* raw = mmap(nullptr, padded, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -522,7 +530,8 @@ void Exl3ResidentBacking::activate(const std::vector<std::pair<int,int>>& gpu, O
             // All physical pages in [chunk_off, chunk_off + chunk_bytes) are now populated with
             // immutable expert bytes: MemAvailable reflects real committed RAM and GPU userptr
             // registration binds the final pages instead of unpopulated zero-page PTEs.
-            if (m.registered_bytes <= m.options.max_gpu_register_bytes &&
+            // An allocator-owned arena is already pinned as one contiguous range.
+            if (!m.pinned && m.registered_bytes <= m.options.max_gpu_register_bytes &&
                 chunk_bytes <= m.options.max_gpu_register_bytes - m.registered_bytes) {
                 if (!m.options.lock(m.base + chunk_off, chunk_bytes, lerr)) {
                     reg_err = std::make_exception_ptr(
@@ -534,7 +543,7 @@ void Exl3ResidentBacking::activate(const std::vector<std::pair<int,int>>& gpu, O
                 m.bulk_locks.emplace_back(chunk_off, chunk_bytes);
                 m.registered_bytes += chunk_bytes;
                 for (size_t i = b0; i < b1; ++i) exp_list[i]->gpu_pinned = true;
-            } else {
+            } else if (!m.pinned) {
                 if (m.options.check_headroom && !m.options.check_headroom(0, lerr)) {
                     reg_err = std::make_exception_ptr(
                         std::runtime_error("resident EXL3: cannot commit expert RAM: " + lerr));
@@ -565,11 +574,15 @@ void Exl3ResidentBacking::activate(const std::vector<std::pair<int,int>>& gpu, O
 
         m.reads = tot_reads.load(std::memory_order_relaxed);
         m.read_bytes = tot_read_bytes.load(std::memory_order_relaxed);
+        if (m.pinned) {
+            m.spans.emplace_back(0, m.bytes);
+            m.registered_bytes = m.bytes;
+        }
         m.active = true;
         for (const auto& [off, len] : m.bulk_locks)
             m.spans.emplace_back(static_cast<uint64_t>(off), static_cast<uint64_t>(len));
         std::sort(m.spans.begin(), m.spans.end());
-        m.gpu_registered = m.options.gpu_registered && !m.spans.empty();
+        m.gpu_registered = (m.pinned || m.options.gpu_registered) && !m.spans.empty();
         m.immutable_all = true;
         return;
     }

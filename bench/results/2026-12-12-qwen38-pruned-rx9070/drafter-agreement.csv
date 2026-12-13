@@ -1,0 +1,7 @@
+task,format,contexts,first_pick_agreement_pct,all_pick_agreement_pct,complete_block_agreement_pct,mean_confidence_pct,confidence_mae_pp,centered_logits_relative_rms_pct,mean_total_variation_pct,position_1_pct,position_2_pct,position_3_pct,position_4_pct,position_5_pct
+code,q8,52,100.0,100.0,100.0,91.548,0.0,0.0,0.0,100.0,100.0,100.0,100.0,100.0
+code,exl3,52,98.077,96.923,90.385,91.253,2.522,14.807,4.323,98.077,100.0,98.077,96.154,92.308
+code,mxfp4,52,96.154,89.615,76.923,90.213,4.234,25.209,7.134,96.154,96.154,88.462,88.462,78.846
+database,q8,93,100.0,100.0,100.0,77.707,0.0,0.0,0.0,100.0,100.0,100.0,100.0,100.0
+database,exl3,93,95.699,86.667,67.742,78.528,5.414,12.877,7.189,95.699,90.323,88.172,83.871,75.269
+database,mxfp4,93,91.398,80.0,52.688,77.388,8.439,21.975,12.184,91.398,87.097,83.871,74.194,63.441

@@ -24,6 +24,39 @@ double cost(int t) { return 19.0 + 10.5 * (t - 1); }   // ms per round, measured
 int main() {
     std::printf("draft_policy_test\n");
     {
+        const float scores[] = {.75f, .75f, .75f, 1.f, 1.f};
+        using strata::spec::df2_prefix_window;
+        check(df2_prefix_window(scores, 6, .50) == 3, "DFlash2 stops on cumulative confidence");
+        check(df2_prefix_window(scores, 6, .75) == 2, "DFlash2 accepts equality at the prefix boundary");
+        check(df2_prefix_window(scores, 6, .80) == 1, "DFlash2 can verify the anchor alone");
+        check(df2_prefix_window(scores, 6, 0.) == 6, "zero disables DFlash2 prefix trimming");
+        check(df2_prefix_window(scores, 2, .50) == 2, "the DFlash2 window respects its cap");
+    }
+    {
+        float scores[] = {1.f, 1.f, 1.f, 1.f, .2f};
+        check(strata::spec::df2_confidence_window(scores) == 6, "DFlash2 keeps the full window at the threshold");
+        scores[0] = .99f;
+        check(strata::spec::df2_confidence_window(scores) == 3, "DFlash2 shortens when cumulative confidence falls");
+        scores[0] = scores[4] = .5f;
+        check(strata::spec::df2_confidence_window(scores) == 6, "DFlash2 checks the product of all five proposals");
+    }
+    {
+        strata::spec::Df2Acceptance history;
+        history.observe(1, 0);
+        history.observe(2, 1);
+        for (int i = 0; i < 5; ++i) history.observe(6, 1);
+        check(history.rounds() == 5 && history.min_p() == .20f, "DFlash2 waits for six complete prefix checks");
+        history.observe(3, 0);
+        float scores[] = {1.f, 1.f, 1.f, 1.f, .25f};
+        check(history.min_p() == .30f && strata::spec::df2_confidence_window(scores, history.min_p()) == 3,
+              "low prefix acceptance raises the cutoff for the next window");
+        for (int i = 0; i < 6; ++i) history.observe(3, 2);
+        check(history.min_p() == .30f && history.raised_rounds() == 6, "DFlash2 avoids oscillation during recovery");
+        for (int i = 0; i < 8; ++i) history.observe(3, 2);
+        check(history.min_p() == .20f && strata::spec::df2_confidence_window(scores, history.min_p()) == 6,
+              "short windows can restore the original cutoff");
+    }
+    {
         DraftPolicy p(6);
         for (int i = 0; i < 50; ++i) p.observe(false, 4, 2, 0, cost(4));   // MTP windows of 4: 3 tokens each
         const DraftPolicy::Pick k = p.choose(4, 0, 0);

@@ -225,7 +225,7 @@ __global__ __launch_bounds__(256) void gemv(const float* xh, const Exl3Mat* mats
 // half-integer tiles above K4.5 (KBits == 5 && Frac), which the host plan refuses (such a run's
 // alternating spans would need per-window S() shifts).  In: K2..K5 integer and K2.5..K4.5
 // half-integer (KBits <= 5 && (!Frac || KBits <= 4)).
-template <bool Frac, int MAX_ROWS, bool Fused = false, bool FusedSilu = false, int KBits = 2, bool Band8 = false, bool DualGU = false>
+template <bool Frac, int MAX_ROWS, bool Fused = false, bool FusedSilu = false, int KBits = 2, bool Band8 = false, bool DualGU = false, bool CompactK25 = false>
 __global__ __launch_bounds__(256) void gemv_grouped(const float* __restrict__ xh,
                                     const Exl3Mat* __restrict__ gmats,
                                     const int* __restrict__ gfirst, const int* __restrict__ grows,
@@ -314,7 +314,15 @@ __global__ __launch_bounds__(256) void gemv_grouped(const float* __restrict__ xh
         if constexpr (Band8)
             tw = tr + (size_t) blockIdx.x * m.ki * 8 * words + wave * words + (size_t) kt * 8 * words;
         else tw = tr + ((size_t) kt * m.nj + nt) * words;
-        if constexpr (Frac) {
+        if constexpr (CompactK25) {
+            static_assert(Frac && KBits == 2);
+            // Eight K2.5 windows span 34 bits. The last ends at bit
+            // 20*(lane+1), so its trailing padding is at most 28 bits.
+            // Two consecutive dwords always cover both runs, even at wrap.
+            const int last = (20 * lane + 19) >> 5;
+            a = tw[last ? last - 1 : 19];
+            b = tw[last];
+        } else if constexpr (Frac) {
             constexpr int ring = 32 * words;
             const int fst0 = lane * words + KBits + ring;
             const int end0 = lane * words + (4 * KBits + 2) + ring;
@@ -346,7 +354,21 @@ __global__ __launch_bounds__(256) void gemv_grouped(const float* __restrict__ xh
         load(kt + 4, pf0[at], pf1[at], pf2[at], pf3[at]);
         __builtin_amdgcn_sched_barrier(0);
         uint32_t windows[8];
-        if constexpr (!Frac && KBits == 2) {
+        if constexpr (CompactK25) {
+            const int shift = (-20 * (lane + 1)) & 31;
+            // Shift at most 30 in either funnel. Only the first window
+            // extends past bit 31 of the lower funnel. hash16 ignores high bits.
+            const uint32_t lo = __builtin_amdgcn_alignbit(a, b, shift);
+            const uint32_t hi = __builtin_amdgcn_alignbit(a, b, shift + 2);
+            windows[0] = hi >> 16;
+            windows[1] = lo >> 15;
+            windows[2] = lo >> 13;
+            windows[3] = lo >> 10;
+            windows[4] = lo >> 8;
+            windows[5] = lo >> 5;
+            windows[6] = lo >> 3;
+            windows[7] = lo;
+        } else if constexpr (!Frac && KBits == 2) {
             const uint32_t bits = __builtin_amdgcn_alignbit(a, b, ((~(lane << 3)) & 8) << 1);
 #pragma unroll
             for (int j = 0; j < 8; ++j) windows[7-j] = (bits >> (2*j)) & 0xffffu;

@@ -1,0 +1,7 @@
+run,prompt,cutoff,tok_s,decode_ms,rounds,outputs_per_round,accepted,offered,acceptance_pct,raised_windows,eligible_windows,threshold_changes,w1,w2,w3,w4,w5,w6,follow_differences,ssd_reads
+codedynamic1,code,adaptive,128.82,1987.3,54,4.722,201,216,93.06,0,43,0,3,4,4,4,3,36,0,9008
+codefixed1,code,fixed,131.53,1946.4,52,4.904,203,217,93.55,0,,0,2,2,5,3,4,36,1,8992
+dbdynamic1,database,adaptive,82.96,3085.8,106,2.406,149,193,77.2,90,53,3,27,24,27,11,3,14,3,9472
+dbdynamic2,database,adaptive,82.12,3117.6,107,2.383,148,193,76.68,91,52,3,28,25,26,10,4,14,1,9488
+dbfixed1,database,fixed,86.29,2966.7,94,2.713,161,243,66.26,0,,0,12,18,17,16,12,19,2,10080
+dbfixed2,database,fixed,86.2,2969.8,94,2.713,161,241,66.8,0,,0,14,18,14,16,13,19,6,10048
