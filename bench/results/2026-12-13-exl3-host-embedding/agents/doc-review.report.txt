@@ -1,0 +1,120 @@
+
+ ctx_execute language="python" code="import pathlib, re\nbase=pathlib.Path(\"bench/results/2026-12-12-qwen38-p...
+ ---verification dir scripts---
+ == paired.sh
+ 12   STRATA_EXL3_TOKEN_DEVICE=$on flock ~/strata-bench.lock bash "$v/../follow.sh" "$kind" > "$label.log" 2>&1
+ 13   grep -E '^speculation |^decode |^prefill |follow.*differ' "$label.log"|cut -c1-140
+ == run.sh
+ 5 export TOKENS=$(cat "$v/../kl/inputs/creative1.ids") SPEC=6 MAX_NEW=64
+ 13  grep -E '^speculation |^decode ' "$STEM.log"
+ == wrapper.sh
+ ---repeat control.sh full-ish---
+ 1 #!/bin/bash
+ ... (48 more lines, ctrl+o to expand)
+
+
+
+ ctx_execute language="python" code="import pathlib\nbase=pathlib.Path(\"bench/results/2026-12-12-qwen38-prune...
+ ---decode-audit 68-86---
+ 68
+ 69 The existing `STRATA_EXL3_Q5_CHECK=1` diagnostic uses Q8_0 despite its historical name. It checked the first 32 rows per matrix against reconstructed FP16 weights. Median relative L2 error was
+ 0.6154%, range 0.5525–0.8717%. The vocabulary head measured 0.6560%. These percentages describe weights, not task accuracy.
+ 70
+ 71 | Fixed sample | Next tokens scored | Top choice changed | Mean KL | Direct perplexity | Q8_0 perplexity |
+ 72 |---|---:|---:|---:|---:|---:|
+ 73 | Opening documentation | 319 | 20 | 0.02301 | 10.23 | 10.59 |
+ 74 | Python excerpt | 383 | 12 | 0.01282 | 3.816 | 3.814 |
+ 75 | Combined | 702 | 32 | 0.01745 | 5.97 | 6.07 |
+ 76
+ ... (65 more lines, ctrl+o to expand)
+
+
+
+ ctx_execute language="python" code="import pathlib\nbase=pathlib.Path(\"bench/results/2026-12-12-qwen38-prune...
+ database.ids tail b'1,248069,271' trailing_ws 0
+ fiction.ids tail b'1,248069,271' trailing_ws 0
+ essay.ids tail b'1,248069,271' trailing_ws 0
+ follow.ids tail b'2357,25,5829' trailing_ws 0
+ database-follow.ids tail b'98,262,9016\n' trailing_ws 1
+ code1.ids tail b',271,262,687' trailing_ws 0
+ ---kl pilot dir---
+ ['positions.csv', 'python.bf16', 'python.ids', 'python.target', 'python.txt']
+ The separate [24-position Python pilot](pilot/positions.csv) used all 512 router choices and fetched only the selected missing experts. Its mean KL was 0.07571 nats. It is excluded from the table.
+ diff hunks: ['@@ -14,6 +14,49 @@']
+ ... (2 more lines, ctrl+o to expand)
+
+
+
+ ctx_execute language="python" code="import pathlib\nbase=pathlib.Path(\"bench/results/2026-12-12-qwen38-prune...
+ == verification/run.sh
+ 1 #!/bin/bash
+ 2 set -e
+ 3 source ~/strata-exl3-env.sh
+ 4 v=$(dirname "$(realpath "$0")")
+ 5 export TOKENS=$(cat "$v/../kl/inputs/creative1.ids") SPEC=6 MAX_NEW=64
+ 6 export ENGINE=${ENGINE:-$PWD/build-hip/strata} STRATA_EXL3_ENGINE="$v/wrapper.sh"
+ 7 for label; do
+ 8  export STEM=$v/$label
+ 9  echo "$(date +%T) $label"
+ ... (26 more lines, ctrl+o to expand)
+
+
+ Verifying dataset counts and headings against files, marking item 3 as partial fail due to cutoff mismatch.
+
+ Assessing item 3 for incomplete creative row and database output description against file evidence.
+
+ Expanding the assessment to missing prompt sets, database usage, and unsupported causal claims.
+
+
+ $ hc send "$HC_TERMINAL_ID" "FAIL overall
+ 1 PASS Categories/names: kl/prompts.md:5-113 has prose1-3, math1-3, science1-3, creative1-3, code1-3; kl/README.md:11-15 same five domains, 288 positions each, :20 code is Python/SQL/JavaScript, :32
+ first 96 tokens no chat/special. passages.tsv = 15 rows, 3 per category. 1440 provenance: kl/README.md:16 Overall 1440 = 5x288.
+ 2 PASS Counted comma IDs myself: all 15 kl/inputs/*.ids = 96 each; database.ids=37; follow.ids=256; database-follow.ids=256; fiction.ids=64; essay.ids=62. No mismatch.
+ 3 FAIL Coding/database 256 supported: follow counts above, draft-cutoff.md:15,43 says 255 forced positions/decisions after first token. Fiction/essay two 512-token samples supported
+ drafter-comparison.md:57. Creative1 row incomplete: verification/run.sh:5 MAX_NEW=64 SPEC=6; verification/README.md:9 three runs compared same initial token 328, differing first-window residual
+ hashes, same argmax 2523; :11 also three device runs plus two repeats matched over 22 windows/64 IDs. New row gives none of this measured detail.
+ 4 PASS All relative links in README.md:22-47 resolve: kl/README.md, kl/prompts.md, kl/passages.tsv, kl/inputs/, follow.ids, runs.csv, database.ids, database-follow.ids, cache-confidence.md,
+ draft-cutoff.md, fiction.ids, essay.ids, drafter-comparison.md, verification/README.md.
+ 5 FAIL Launcher part passes: examples/qwen38-pruned-pinned.sh:25 default TOKENS counted 37, :24 LRU cache/tests thinking disabled. No sixth KL category passes per kl/README.md:11-15. But Database
+ exists only as prompt/continuation pair is false: decode-next.md:22-23,45-48 runs database.ids free via launcher SPEC=4/6. Also verification/repeat/README.md:28 calls chat the sixth prompt, so
+ wording conflicts.
+ 6 FAIL Mostly plain and measured, but README.md:54-56 causal claim that acceptance/throughput move together because inputs reused is unsupported; Token IDs authoritative including trailing
+ whitespace is unexplained (most .ids have no trailing whitespace).
+ Defects by severity: HIGH repeat study omitted entirely: verification/repeat/README.md:28 five first KL prefixes plus 37-token chat, 128 greedy tokens, 3 processes x2 settings=36 trials
+ (run.sh:6,10), plus four 128-token creative controls (control.sh:11). Contradicts every prompt set claim README.md:41-42. MEDIUM tokenizer.py teacher-forced samples omitted: decode-audit.md:79 320
+ tokens/319 scored and 384/383, dense-q6.md:44. LOW kl/pilot 24-position pilot omitted kl/README.md:36, and database documented-in omits decode-next.md."
+
+ {"started":true,"status":"working","turn":0}
+
+ Took 0.2s
+
+
+
+ FAIL overall
+ 1 PASS Categories/names: kl/prompts.md:5-113 has prose1-3, math1-3, science1-3, creative1-3, code1-3; kl/README.md:11-15 same five domains, 288 positions each, :20 code is Python/SQL/JavaScript, :32
+ first 96 tokens no chat/special. passages.tsv = 15 rows, 3 per category. 1440 provenance: kl/README.md:16 Overall 1440 = 5x288.
+ 2 PASS Counted comma IDs myself: all 15 kl/inputs/*.ids = 96 each; database.ids=37; follow.ids=256; database-follow.ids=256; fiction.ids=64; essay.ids=62. No mismatch.
+ 3 FAIL Coding/database 256 supported: follow counts above, draft-cutoff.md:15,43 says 255 forced positions/decisions after first token. Fiction/essay two 512-token samples supported
+ drafter-comparison.md:57. Creative1 row incomplete: verification/run.sh:5 MAX_NEW=64 SPEC=6; verification/README.md:9 three runs compared same initial token 328, differing first-window residual
+ hashes, same argmax 2523; :11 also three device runs plus two repeats matched over 22 windows/64 IDs. New row gives none of this measured detail.
+ 4 PASS All relative links in README.md:22-47 resolve: kl/README.md, kl/prompts.md, kl/passages.tsv, kl/inputs/, follow.ids, runs.csv, database.ids, database-follow.ids, cache-confidence.md,
+ draft-cutoff.md, fiction.ids, essay.ids, drafter-comparison.md, verification/README.md.
+ 5 FAIL Launcher part passes: examples/qwen38-pruned-pinned.sh:25 default TOKENS counted 37, :24 LRU cache/tests thinking disabled. No sixth KL category passes per kl/README.md:11-15. But Database
+ exists only as prompt/continuation pair is false: decode-next.md:22-23,45-48 runs database.ids free via launcher SPEC=4/6. Also verification/repeat/README.md:28 calls chat the sixth prompt, so
+ wording conflicts.
+ 6 FAIL Mostly plain and measured, but README.md:54-56 causal claim that acceptance/throughput move together because inputs reused is unsupported; Token IDs authoritative including trailing
+ whitespace is unexplained (most .ids have no trailing whitespace).
+ Defects by severity: HIGH repeat study omitted entirely: verification/repeat/README.md:28 five first KL prefixes plus 37-token chat, 128 greedy tokens, 3 processes x2 settings=36 trials
+ (run.sh:6,10), plus four 128-token creative controls (control.sh:11). Contradicts every prompt set claim README.md:41-42. MEDIUM tokenizer.py teacher-forced samples omitted: decode-audit.md:79 320
+ tokens/319 scored and 384/383, dense-q6.md:44. LOW kl/pilot 24-position pilot omitted kl/README.md:36, and database documented-in omits decode-next.md.
+
+
+ Report sent to t4v via hc send as requested.
+
+   Prompt Enhancer  anthropic/claude-opus-5-5 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/run/media/system/BigDrive/Strata/Strata-EXL3-embhost (amd-exl3-community)
+↑39k ↓12k R475k CH94.4% $0.012 (sub) 6.3%/1.0M (auto)                                                                                                                        (meta) muse-ember-1.1 • max
+bh O▕████████▏ P▕░░░░░░░░▏ X▕█░░░░░░░▏ ⠧ [observer] herdr 0.9.5

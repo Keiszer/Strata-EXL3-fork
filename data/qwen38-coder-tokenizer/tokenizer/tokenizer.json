@@ -1,0 +1,32 @@
+{
+ "model": "gpt2",
+ "pre": "qwen35",
+ "vocab_size": 248320,
+ "n_merges": 247587,
+ "special_ids": {
+  "<|endoftext|>": 248044,
+  "<|im_start|>": 248045,
+  "<|im_end|>": 248046,
+  "<|object_ref_start|>": 248047,
+  "<|object_ref_end|>": 248048,
+  "<|box_start|>": 248049,
+  "<|box_end|>": 248050,
+  "<|quad_start|>": 248051,
+  "<|quad_end|>": 248052,
+  "<|vision_start|>": 248053,
+  "<|vision_end|>": 248054,
+  "<|vision_pad|>": 248055,
+  "<|image_pad|>": 248056,
+  "<|video_pad|>": 248057,
+  "<|audio_start|>": 248070,
+  "<|audio_end|>": 248071,
+  "<tts_pad>": 248072,
+  "<tts_text_bos>": 248073,
+  "<tts_text_eod>": 248074,
+  "<tts_text_bos_single>": 248075,
+  "<|audio_pad|>": 248076
+ },
+ "add_bos_token": false,
+ "pre_pattern": "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+ "pre_pattern_source": "HF tokenizer.json (same qwen35 pattern as the GGUF)"
+}

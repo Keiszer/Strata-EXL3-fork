@@ -1,0 +1,245 @@
+diff --git a/include/strata/artifact/exl3_pack.hpp b/include/strata/artifact/exl3_pack.hpp
+index 436af0d..368751c 100644
+--- a/include/strata/artifact/exl3_pack.hpp
++++ b/include/strata/artifact/exl3_pack.hpp
+@@ -18,6 +18,7 @@
+ #include <vector>
+ 
+ #include "strata/core/weights.hpp"
++#include "strata/core/geometry.hpp"
+ 
+ namespace strata {
+ 
+@@ -25,6 +26,18 @@ class Exl3Model;
+ 
+ namespace core {
+ 
++/// Reads `num_experts` / `num_experts_per_tok` (or DeepSeek's `n_routed_experts`) out of a model
++/// directory's config.json into `g`, checking `text_config` first.
++///
++/// The compiled ModelGeometry defaults to the canonical Flash-Next 512x10, but a pruned variant
++/// (GSQ-RCO Coder) ships fewer experts, and the router GEMV, the MoE buffers and the top-k all key
++/// off `g.n_expert` / `g.n_expert_used`. The GGUF path resolves these at run time via
++/// geometry_from_gguf(); the EXL3 path has no GGUF metadata, so it resolves them here instead.
++///
++/// Returns false (leaving the struct defaults untouched) when the file, the object or the keys are
++/// absent - so a 512-expert model and a dir with no config.json behave exactly as before.
++bool exl3_geometry_from_config(const std::string& dir, ModelGeometry& g);
++
+ class Exl3Pack {
+ public:
+     explicit Exl3Pack(const std::string& dir);
+diff --git a/src/artifact/exl3_pack.cpp b/src/artifact/exl3_pack.cpp
+index 7c81782..872f710 100644
+--- a/src/artifact/exl3_pack.cpp
++++ b/src/artifact/exl3_pack.cpp
+@@ -4,6 +4,7 @@
+ #include "strata/artifact/exl3_model.hpp"
+ #include "strata/artifact/safetensors.hpp"
+ #include "strata/core/layout.hpp"
++#include "strata/core/mimo_geometry.hpp"   // mimo_json: the tiny config.json reader
+ #include "strata/kernels/exl3.hpp"
+ #include "strata/kernels/cpu/exl3.hpp"
+ #include "strata/kernels/native_mmvq.hpp"
+@@ -19,6 +20,8 @@
+ #include <thread>
+ #include <cstdio>
+ #include <cstring>
++#include <fstream>
++#include <sstream>
+ #include <map>
+ #include <stdexcept>
+ #include <string>
+@@ -591,11 +594,48 @@ bool stage_exl3_requantized(Exl3Pack::Impl& im, const RoleSpec& r, const ModelGe
+     return true;
+ }
+ 
++// geometry.hpp's Flash-Next branch hardcodes n_expert = 512 (with the comment "pruned variants
++// (GSQ-RCO Coder) ship fewer"). check_one() validates every tensor against that, so a pruned
++// 256-expert model fails as "blk.0.ffn_gate_inp.weight ne1 is 256, the kernels require 512".
++//
++// Read the real counts from the model's own config.json. Only n_expert / n_expert_used are
++// overridden: n_embd and n_layers already match Flash-Next (2560 / 48) in that branch, and the
++// kernels are parameterized on g.n_expert (the 512/k=10 fast paths are gated and simply drop out).
++//
++// Tolerant by design: a missing file, a non-object, or an absent key leaves the struct defaults,
++// so a 512-expert model and any dir without config.json behave exactly as before.
++bool exl3_geometry_from_config(const std::string& dir, ModelGeometry& g) {
++    std::ifstream in(dir + "/config.json", std::ios::binary);
++    if (!in) return false;
++    std::ostringstream ss;
++    ss << in.rdbuf();
++    const std::string text = ss.str();   // the parser holds a reference: `text` must outlive it
++    mimo_json::Parser p(text);
++    std::shared_ptr<mimo_json::Value> doc = p.document();
++    if (!doc || doc->type != mimo_json::Value::Type::Object) return false;
++
++    const mimo_json::Value* scope = doc.get();
++    if (const mimo_json::Value* tc = doc->find("text_config"); tc != nullptr && tc->type == mimo_json::Value::Type::Object)
++        scope = tc;
++
++    int64_t v = 0;
++    bool any = false;
++    // Qwen-style configs use num_experts; DeepSeek-style use n_routed_experts. Accept both.
++    if (mimo_json::get_int(scope, "num_experts", v) || mimo_json::get_int(scope, "n_routed_experts", v)) {
++        if (v > 0 && v <= 512) { g.n_expert = v; any = true; }
++    }
++    if (mimo_json::get_int(scope, "num_experts_per_tok", v)) {
++        if (v > 0 && v <= 64) { g.n_expert_used = v; any = true; }
++    }
++    return any;
++}
++
+ bool Exl3Pack::build(WeightTable& wt, std::string& err, void* stream, int layer_lo, int layer_hi) {
+     (void) stream;
+     Impl& im = *impl_;
+     try {
+-        const ModelGeometry g;
++        ModelGeometry g;
++        (void) exl3_geometry_from_config(im.dir, g);   // keeps the struct defaults when absent
+         int device = -1;
+         if (layer_lo < 0 || layer_lo >= layer_hi || layer_hi > (int) g.n_layers || !im.dev_allocs.empty() ||
+             cudaGetDevice(&device) != cudaSuccess || device != im.device) {
+diff --git a/src/kernels/cuda/exl3_experts.cu b/src/kernels/cuda/exl3_experts.cu
+index b14cf96..ed015f9 100644
+--- a/src/kernels/cuda/exl3_experts.cu
++++ b/src/kernels/cuda/exl3_experts.cu
+@@ -1859,6 +1859,13 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
+             }
+             try { impl_->ram.assign(at, 0); } catch (const std::exception&) { impl_->ram_slots = 0; }
+             if (impl_->ram_slots > 0) {
++                // ram_pinned must be sized HERE, not only in restore_tail/run/run_multi (:2651/:3390/:4212).
++                // Exl3ExpertStream::warmup_fill() reaches queue_expert() as the FIRST prepare_expert
++                // caller without assigning ram_pinned first, so a profile (or uniform) warmup wrote
++                // `ram_pinned[s] = 1` through a null base at :1252 -> SIGSEGV on the first expert.
++                // MiMo (mimo_engine.cu:2447-2448, fill_primary -> warmup_fill :1692) hits the same path.
++                // ram_slots==0 skips this block, which is why --expert-ram-cache 0 never crashed.
++                impl_->ram_pinned.assign((size_t) impl_->ram_slots, 0);
+                 impl_->ram_layers.resize((size_t) n_layers);
+                 for (Impl::RamLayer& rl : impl_->ram_layers) {
+                     rl.tick.assign((size_t) impl_->ram_slots, 0);
+@@ -3350,6 +3357,16 @@ bool Exl3ExpertStream::run_single_impl(int layer, const float* x_f32, const int*
+     const long n = impl_->n_embd;
+     static const bool timing_env = std::getenv("STRATA_EXL3_TIME") != nullptr;
+     const bool timing = timing_env && !device_io;   // async work is timed on the caller's stream
++    // STRATA_EXL3_TIME instrumentation: the host `d2h` span (t_ffn1 -> after sync) charges GPU FFN
++    // execution + miss-DMA wait + f16 + D2H + sync wakeup to one number, so a real GPU cost cannot be
++    // told from a sync-wakeup cost. These three stream events split it: (i) before the hit dispatch,
++    // (ii) after the scatter, (iii) after the D2H enqueue. Records only - no behaviour change.
++    static thread_local cudaEvent_t ev_i = nullptr, ev_ii = nullptr, ev_iii = nullptr;
++    if (timing && ev_i == nullptr) {
++        (void) cudaEventCreate(&ev_i);
++        (void) cudaEventCreate(&ev_ii);
++        (void) cudaEventCreate(&ev_iii);
++    }
+     // run_multi already uses the small-wave policy. Opt in separately for the legacy
+     // single-token host API, whose packed expert misses otherwise wake the entire pool.
+     static const bool run_stage = strata::core::exl3_flag("STRATA_EXL3_RUN_STAGE", nullptr, false);
+@@ -3524,6 +3541,7 @@ bool Exl3ExpertStream::run_single_impl(int layer, const float* x_f32, const int*
+     // nothing has to wait for the host: the kernel is enqueued before the workers start, and the miss FFN
+     // follows the staging copies on the same stream.  Without the split the whole FFN waited for the last
+     // miss, which is most of the doorbell.
++    if (timing) (void) cudaEventRecord(ev_i, st);
+     if (!hrow.empty())
+         dispatch(0, hg, hu, hd, hrow, impl_->d_hit);
+     impl_->stage_parallel(run_stage || device_io);
+@@ -3548,12 +3566,14 @@ bool Exl3ExpertStream::run_single_impl(int layer, const float* x_f32, const int*
+                           impl_->d_rows, stream);
+     }
+     const auto t_ffn1 = std::chrono::steady_clock::now();
++    if (timing) (void) cudaEventRecord(ev_ii, st);
+     if (device_io && cpu_rows) for (int i = 0; i < k; ++i) if (cpu_rows[i])
+         if (cudaMemsetAsync(impl_->d_rows + (size_t) i * n, 0, (size_t) n * sizeof(uint16_t), st) != cudaSuccess)
+             throw std::runtime_error("exl3: cannot clear CPU-refused device row");
+     f16_to_f32_rows_kernel<<<(unsigned)((n * k + 255) / 256), 256, 0, st>>>(impl_->d_rows, device_io ? out : impl_->d_out, n * k);
+     if (device_io) return cudaGetLastError() == cudaSuccess;
+     if (cudaMemcpyAsync(out, impl_->d_out, (size_t) n * k * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess) return false;
++    if (timing) (void) cudaEventRecord(ev_iii, st);
+     const cudaError_t se = cudaStreamSynchronize(st);
+     // The staging-stream barrier only matters when THIS call staged something (a miss read): the
+     // FFN's own reads are already ordered by the stage_done event wait above, and the barrier's
+@@ -3575,14 +3595,26 @@ bool Exl3ExpertStream::run_single_impl(int layer, const float* x_f32, const int*
+         impl_->ffn_ms += std::chrono::duration<double, std::milli>(t_ffn1 - t_up1).count();
+         impl_->d2h_ms += std::chrono::duration<double, std::milli>(t_d2h1 - t_ffn1).count();
+         impl_->call_ms += std::chrono::duration<double, std::milli>(t_d2h1 - t_call0).count();
++        // the split: gpu_ffn = (i)->(ii) dispatch+scatter GPU time, gpu_dma = (ii)->(iii) f16+D2H enqueue.
++        // (host d2h) minus sand = sync wakeup + first-touch latency.
++        static thread_local double split_ffn = 0.0, split_dma = 0.0;
++        if (ev_i != nullptr) {
++            float ms_ab = 0.0f, ms_bc = 0.0f;
++            if (cudaEventElapsedTime(&ms_ab, ev_i, ev_ii) == cudaSuccess) split_ffn += ms_ab;
++            if (cudaEventElapsedTime(&ms_bc, ev_ii, ev_iii) == cudaSuccess) split_dma += ms_bc;
++        }
+         if (layer == impl_->n_layers - 1) {
+             const long long uses = impl_->hits + impl_->misses;
+             std::fprintf(stderr, "exl3 stream: %lld experts, %.1f%% cached, cpu %lld, host %.1f%% (%lld reads) | "
+-                                 "upload %.1f ms, ffn %.1f ms, d2h %.1f ms, pool %.1f ms per token\n", uses,
++                                 "upload %.1f ms, ffn %.1f ms, d2h %.1f ms, pool %.1f ms per token | "
++                                 "gpu_ffn %.1f ms, gpu_dma %.1f ms, sync_wakeup %.1f ms\n", uses,
+                          100.0 * (double) impl_->hits / (double) std::max<long long>(uses, 1),
+                          impl_->cpu_refused,
+                          100.0 * (double) impl_->ram_hits / (double) std::max<long long>(impl_->ram_hits + impl_->ram_misses, 1),
+-                         impl_->ram_misses, impl_->up_ms, impl_->ffn_ms, impl_->d2h_ms, impl_->call_ms);
++                         impl_->ram_misses, impl_->up_ms, impl_->ffn_ms, impl_->d2h_ms, impl_->call_ms,
++                         split_ffn, split_dma, impl_->d2h_ms - split_ffn - split_dma);
++            split_ffn = 0.0;
++            split_dma = 0.0;
+             impl_->hits = impl_->misses = 0;
+             impl_->cpu_refused = 0;
+             impl_->ram_hits = impl_->ram_misses = 0;
+diff --git a/src/kernels/exl3_qwen_band8_test.cpp b/src/kernels/exl3_qwen_band8_test.cpp
+index e0419d0..5abc74b 100644
+--- a/src/kernels/exl3_qwen_band8_test.cpp
++++ b/src/kernels/exl3_qwen_band8_test.cpp
+@@ -572,6 +572,31 @@ int main()
+             native_ok = true;
+         } catch (...) {}
+         check(native_ok, "the native stream still accepts a managed RAM cache (default unchanged)");
++
++        // REGRESSION (#expert-ram-cache SIGSEGV): constructing a native stream with a managed RAM
++        // cache is not enough - warmup_fill() reaches queue_expert() as the first prepare_expert
++        // caller WITHOUT first assigning Impl::ram_pinned, and queue_expert then wrote
++        // `ram_pinned[s] = 1` through a null base (exl3_experts.cu:1252). The ctor now sizes
++        // ram_pinned beside ram/tick/key, so this call must complete instead of faulting.
++        // Regression test required by review: exercise warmup as the FIRST caller, ram > 0.
++        {
++            bool warm_ok = false;
++            std::string werr;
++            try {
++                k::Exl3ExpertStream s(fx.dir.string(), EMB, LAYERS, 0, nullptr, (size_t)1 << 20,
++                                      (size_t)16 << 20, 0, LAYERS, 0, "model.language_model.layers.");
++                const std::vector<std::pair<int32_t, int32_t>> ranked = {
++                    {0, 0}, {0, 1}, {1, 0}, {1, 1}, {LAYERS - 1, 0} };
++                int64_t n_filled = 0, n_bytes = 0;
++                warm_ok = s.warmup_fill(ranked, &n_filled, &n_bytes, werr);
++                check(n_filled >= 0 && n_bytes >= 0, "warmup_fill reports a coherent fill count");
++            } catch (const std::exception& e) {
++                werr = e.what();
++            } catch (...) {
++                werr = "unknown exception";
++            }
++            check(warm_ok, ("warmup_fill is safe as the first caller with a RAM cache: " + werr).c_str());
++        }
+     }
+ 
+     // ---- 7: REAL launcher env, REAL verify-window shape (the e2e divergence pinpoint) ------
+diff --git a/src/program/generate.cpp b/src/program/generate.cpp
+index 0f78b54..0312ccf 100644
+--- a/src/program/generate.cpp
++++ b/src/program/generate.cpp
+@@ -4027,6 +4027,15 @@ int main(int argc, char** argv) {
+     // pruned variant (GSQ-RCO Coder, fewer than 512 experts) differs from
+     strata::core::ModelGeometry g;
+     int64_t K = g.n_expert_used;
++    // THE EXL3 PATH RESOLVES ITS EXPERT COUNT HERE, for the same reason the GGUF path does it in the
++    // native_preset branch below: n_expert and top-k are RUN-TIME sizes, and a pruned variant
++    // (GSQ-RCO Coder) ships fewer experts than the compiled 512x10. The router GEMV, the MoE buffer
++    // sizes and the top-k all key off g.n_expert / K, so leaving this at the compiled default makes
++    // the router scan 512 logits out of a 256-row weight and route to expert ids that do not exist.
++    // The EXL3 model directory has no GGUF metadata, so the counts come from its config.json.
++    if (!o.exl3_dir.empty()) {
++        if (strata::core::exl3_geometry_from_config(o.exl3_dir, g)) K = g.n_expert_used;
++    }
+     // THE ROPE CONFIG RESOLVES HERE, BEFORE ANY WEIGHT MOVES - the CLI and the model file have both spoken,
+     // and `session_init` below builds the rope table from it and captures the kernels reading its constants
+     // (rope_scaling.hpp); the only hard constraint is "set before that", and dying on a bad rope key beats

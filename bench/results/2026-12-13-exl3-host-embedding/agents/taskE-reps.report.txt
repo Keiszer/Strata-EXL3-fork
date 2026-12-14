@@ -1,0 +1,120 @@
+   75 The arm must be verifiable from the log, or the row fails. In
+   76 `src/program/generate.cpp` the host block runs only when the value is not
+      ...
+  146   <lo>..<hi>, total <total> slots` (`exl3_experts.cu:1568`), recorded as
+  147   `layer_balance_*`
+  148
+  149 Columns: the required set is
+ -150
+ `run,prompt,domain,arm,spec,decode_tok_s,prompt_tokens,prompt_tok_s,ttft_ms,slots_per_layer,vram_free_gib,hit_rate_pct,callback_ms,verify_ms,wait_ms,host_ms,plan_ms,actq_ms,jobs_ms,cpu_ms,stage_ms,c
+ ommit_ms,draft_ms,adapt_wait_ms,adapt_join_ms,swaps_per_window,cpu_experts_ms,vram_hits_ms,pcie_ms,output_sha256,arm_confirmed,raw_timing,exit`,
+ +193
+ `run,rep,prompt,domain,arm,spec,decode_tok_s,prompt_tokens,prompt_tok_s,ttft_ms,slots_per_layer,vram_free_gib,hit_rate_pct,callback_ms,verify_ms,wait_ms,host_ms,plan_ms,actq_ms,jobs_ms,cpu_ms,stage_
+ ms,commit_ms,draft_ms,adapt_wait_ms,adapt_join_ms,swaps_per_window,cpu_experts_ms,vram_hits_ms,pcie_ms,output_sha256,arm_confirmed,raw_timing,exit`,
+  151 plus provenance and split columns (`timing_source`, `profile_source`,
+  152 `callback_launch_ms`, `callback_primary_ms`, `callback_finish_ms`,
+  153 `callback_other_ms`, `raw_profile`, `raw_dispatch`, the `cli_*` CLI-stats
+  154 columns, `spec_rounds`, `spec_accepted`, `spec_drafts`,
+      ...
+  220 ## What a PASS looks like
+  221
+  222 Machine-checkable from `results.csv` and `summary.md` alone:
+  223
+ -224 1. 30 rows, all `exit=0`, `arm_confirmed=1` on all 30 (host lines present
+ -225    on host rows, no embedding line on vram rows).
+ +267 1. 15 × 2 × reps rows (30 at `--reps 1`, 90 at `--reps 3`), all `exit=0`,
+ +268    `arm_confirmed=1` on every row (host lines present on host rows, no
+ +269    embedding line on vram rows), with `rep` covering 1..reps for every
+ +270    prompt and arm.
+  226 2. No missing required metric on any row: decode tok/s, prompt
+  227    tokens/tok/s, slots/layer and GiB free, and a breakdown from one
+  228    labelled source (`timing_source` the same on both arms of a prompt
+  229    for the delta to be meaningful; on `cli_stats` rows that includes
+      ...
+  233 3. `slots_per_layer` higher on host than vram on the same prompt — the
+  234    table is 1,184 MiB on this model (248,320 × 2,560 BF16, `generate.cpp:4275`),
+  235    about 17 slots/layer at 1.50 MiB per slot (plan.md, measured on the
+  236    RX 9070 verification logs). The slot delta is printed per prompt.
+ -237 4. A decode delta (host − vram, tok/s) with its sign, per prompt and as a
+ -238    median overall and by domain, with the breakdown deltas beside it
+ +282 4. A decode delta (host − vram, tok/s) with its sign, per prompt (delta of
+ +283    arm medians, with per-rep paired deltas and within-arm spreads beside
+ +284    it) and as a median across prompts overall and by domain, with the
+ +285    favour counts and sign-test style line and the breakdown deltas
+  239    explaining where the time went or was saved. There is no numeric
+  240    threshold in this harness; the sign and the breakdown are the result,
+  241    and whether it justifies changing any default is a separate decision
+  242    carrying these numbers (plan.md adoption test).
+      ...
+
+
+
+ $ grep -n "30 runs\|n=1\|<prompt>-<arm>\.log\|one run per prompt\|30 rows\|30/30" bench/results/2026-12-13-exl3-host-embedding/ab15/ab15.sh
+ bench/results/2026-12-13-exl3-host-embedding/ab15/README.md; echo ---; bash -n bench/results/2026-12-13-exl3-host-embedding/ab15/ab15.sh && echo SYNTAX_OK;
+ bench/results/2026-12-13-exl3-host-embedding/ab15/ab15.sh --dry-run --reps 3 2>&1 | grep -c '^  STRATA_EXL3_EMB='
+
+ ... (4 earlier lines, ctrl+o to expand)
+ bench/results/2026-12-13-exl3-host-embedding/ab15/README.md:79:bench/results/2026-12-13-exl3-host-embedding/ab15/ab15.sh                     # the real A/B at --reps 1 (30 runs)
+ bench/results/2026-12-13-exl3-host-embedding/ab15/README.md:86:log (including the pre-reps `<prompt>-<arm>.log` naming) is moved to
+ ---
+ SYNTAX_OK
+ 90
+
+ Took 0.1s
+
+
+
+ $ git status --porcelain -- bench/results/2026-12-13-exl3-host-embedding/ab15/ab15.sh bench/results/2026-12-13-exl3-host-embedding/ab15/README.md; git diff --stat --
+ bench/results/2026-12-13-exl3-host-embedding/ab15/ 2>/dev/null | tail -3; ls bench/results/2026-12-13-exl3-host-embedding/ab15/ | head -20
+
+ ... (20 earlier lines, ctrl+o to expand)
+ math2-host.log
+ math2-vram.log
+ math3-host.log
+ math3-vram.log
+ prose1-host.log
+
+ Took 0.0s
+
+
+
+ $ hc send t4c "E reps done. Changed only ab15/ab15.sh + ab15/README.md. --reps N (default 1; --reps=N too; invalid/0 -> exit 2). Loop is prompt -> rep -> arm, fresh process/run, same single flock.
+ Order: vram first iff (rep + 1-based prompt index) even. R=3 pattern: odd prompts V,H / H,V / V,H; even prompts H,V / V,H / H,V -- each prompt both orders (2+1), neither arm always first; R=1
+ reproduces the original ABBA exactly. Verified in dry-run output (prose1 runs1-6, prose2 runs7-12, math1 runs19-24).
+
+ CSV: new rep column right after run (83 cols); logs <prompt>-<arm>-r<rep>.log. results.csv/summary/logs (incl. pre-reps naming for reps 1..N) archived ONCE at start, not per rep. Arm confirmation,
+ failed-row discipline (exit!=0, empty metrics), all parsed columns unchanged.
+
+ Summary now reports per prompt: arm decode medians across reps, delta of medians, per-rep paired deltas (matched on rep) listed with min/max, within-arm spread (max-min decode) per arm, slots
+ medians. Across 15: median delta-of-medians overall+by domain, favour host/vram/tie counts, sign-test style line (k of n positive, expected n/2 = 7.5 of 15 under no effect, plain count no p-value),
+ same for embed phase (lower=better: favour host = delta<0), median within-arm spread per arm. Breakdown tables now delta-of-medians across reps per prompt -> median over prompts. Verdict expects
+ 30*REPS rows.
+
+ Verification: bash -n OK; --dry-run =30 commands, --dry-run --reps 3 =90 (both arg orders), directory listing identical before/after (writes nothing). Parser over real prose1 logs (current on-disk
+ versions): both complete exit=0, rep=1 recorded (vram decode 64.70, 113 slots, embed .365; host 70.14, 130 slots, embed .097, arm_confirmed=1 both). Summary smoke-tested on a rep-expanded /tmp CSV:
+ medians/paired min-max/spreads/favour+sign/embed lines all correct. No benchmark/model/ninja run. Ready for --reps 3 (archive-prev will move the R=1 results.csv/logs aside once at start)."
+
+ {"started":true,"status":"done","turn":51}
+
+ Took 0.2s
+
+
+ Replicates added and reported to the coordinator via hc send t4c.
+
+ - --reps N (default 1): prompt → rep → arm loops, fresh process per run, same single flock. --dry-run --reps 3 prints 90 commands and writes nothing; default dry-run still prints 30.
+ - Order: vram first iff (rep + prompt index) is even — odd prompts run V,H / H,V / V,H at R=3, even prompts mirror; R=1 reproduces the original ABBA exactly.
+ - CSV gains rep after run; logs are <prompt>-<arm>-r<rep>.log; existing outputs archived once at start.
+ - Summary now reports per-prompt arm medians, delta of medians, per-rep paired deltas with min/max, within-arm spreads, favour counts with plain sign-test-style lines for decode and embed, and
+   median spreads across prompts.
+ - Verified: bash -n OK, parser still produces complete rows from both real prose1 logs, summary smoke-tested on a rep-expanded /tmp CSV.
+
+ Observational memory: 2 repeated notices this run — observer skipping inferzero/qwen3.6-35b-a3b-mtp (cooldown — details in cooldown log) (×34); observer skipped — all candidates failed
+ (sessionFallback disabled, won't use main model) (×17)
+
+   Prompt Enhancer  anthropic/claude-opus-5-5 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/run/media/system/BigDrive/Strata/Strata-EXL3-embhost (amd-exl3-community)
+↑169k ↓86k R11M CH99.6% $0.105 (sub) 18.2%/1.0M (auto)                                                                                                                       (meta) muse-ember-1.1 • max
+bh O▕████████▏ P▕░░░░░░░░▏ X▕█░░░░░░░▏ herdr 0.9.5

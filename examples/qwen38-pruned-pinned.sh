@@ -63,6 +63,13 @@ if [[ "$spec" != 0 ]]; then
     # DRAFT_CONF=0.5 selects cumulative prefix trimming instead of the 3/6 rule.
     if [[ -n "${DRAFT_CONF:-}" ]]; then draft+=(--draft-conf "$DRAFT_CONF"); fi
 fi
-exec "$engine" --gpu 0 --exl3 "$model" --ple-gguf "$ple" --ple-io direct --ple-row-cache 0 \
+# Extra engine flags from the caller, appended last so they win over the defaults above: an
+# argument this launcher does not set (--adapt-*, --no-hit-poke, --vram-reserve-mib, …) is the only
+# way to reach those options from here. With no arguments the command line is byte-identical.
+# The PLE table may come from the FP8 safetensors instead of the BF16 GGUF shard: PLE_EXL3=<path>
+# selects it (half the bytes per row: 160 vs 320). Unset keeps the GGUF above, byte-identically.
+ple_args=(--ple-gguf "$ple")
+[[ -n "${PLE_EXL3:-}" ]] && ple_args=(--ple-exl3 "$PLE_EXL3")
+exec "$engine" --gpu 0 --exl3 "$model" "${ple_args[@]}" --ple-io direct --ple-row-cache 0 \
     --expert-profile "$profile" --expert-cache "${EXPERT_CACHE:-auto}" --expert-ram-cache 0 \
-    --max-context 4096 --kv fp16 --tokens "$tokens" --max-new "${MAX_NEW:-256}" --stats "${draft[@]}" "${decode[@]}"
+    --max-context 4096 --kv fp16 --tokens "$tokens" --max-new "${MAX_NEW:-256}" --stats "${draft[@]}" "${decode[@]}" "$@"

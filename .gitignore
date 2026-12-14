@@ -79,3 +79,7 @@ notes/rdna_probe
 notes/rdna_probe2
 notes/shared_probe
 notes/rdna_ab
+
+# local coordination lock and superseded bench-run archives (runtime state, not source)
+/.build.lock
+*.prev-*

@@ -1,0 +1,120 @@
+
+
+ Found a broken pilot link at line 45; now confirming remaining line evidence and checking for unmeasured claims.
+
+
+ grep /Teacher-forced|320 tokens|319|24-position|six-prompt|three fresh|18 launches|spread across|Replay and|Database \|/ in bench/results/2026-12-12-qwen38-pruned-rx9070/README.md
+
+ README.md:20: six-prompt generation set (one domain each), and the replay and long-generation sets the later reports use.
+ README.md:24: **Teacher-forced distribution checks.** The [full BF16 KLD benchmark](kl/README.md) uses 15 passages, three
+ README.md:41: Two further teacher-forced samples come from engine code rather than from these passages: the first 320 tokens
+ README.md:43: encoded with the checkpoint tokenizer and no added special tokens, scoring every position but the last (319 and
+ README.md:45: A separate [24-position Python pilot](pilot/positions.csv) used all 512 router choices and is excluded from the
+ README.md:48: **Generation by domain (the six-prompt set).** The [DFlash2 prompt dispatch study](verification/repeat/README.md)
+ README.md:49: runs six domains, three fresh processes per prompt per setting, 128 greedy output tokens each. Five are the
+ README.md:63: The spread across domains (65.56 to 116.82 tok/s in the default arm) is larger than the difference between
+ README.md:65: [study](verification/repeat/README.md) also records what actually changed: across 18 launches per setting,
+ README.md:69: **Replay and long-generation sets.** Other reports in this directory take their own inputs, all through the
+ README.md:75: | Database | [database.ids](database.ids), 37 tokens | fixed [256-token continuation](database-follow.ids) when replayed; also generated freely |
+ [cache-confidence](cache-confidence.md), [draft-cutoff](draft-cutoff.md), [decode-next](decode-next.md) |
+
+
+
+ grep /Creative control|328|2523|102 tokens|121 versus|fixed 256|two 512|Fiction \|/ in bench/results/2026-12-12-qwen38-pruned-rx9070/README.md
+
+ README.md:76: | Fiction | [fiction.ids](fiction.ids), 64 tokens, a 900-word short-story request | free generation, two 512-token samples | [drafter-comparison](drafter-comparison.md) |
+ README.md:77: | Narrative essay | [essay.ids](essay.ids), 62 tokens, a 900-word essay request | free generation, two 512-token samples | [drafter-comparison](drafter-comparison.md) |
+ README.md:84: **Creative control.** The creative prefix carries two extra studies. The [verification
+ README.md:86: ([run.sh](verification/run.sh)): all three emitted the same first token (328) while their first verification
+ README.md:87: windows already differed in residual hash, and the target argmax (2523) was the same; three device-path runs
+ README.md:91: fixed-six controls matched each other and shared their first 102 tokens with the adaptive run, repeating one
+ README.md:93: the cache size (121 versus 113 slots per layer) both change between plain and speculative decode, so none of
+
+
+
+ read examples/qwen38-pruned-pinned.sh:20-34
+
+
+
+ read bench/results/2026-12-12-qwen38-pruned-rx9070/decode-audit.md:68-81
+
+
+
+ read bench/results/2026-12-12-qwen38-pruned-rx9070/README.md:41-95
+
+
+
+ ctx_execute language="python" code="import pathlib,re\nt=pathlib.Path(\"examples/qwen38-pruned-pinned.sh\").r...
+ launcher tokens count 37 tokens="${TOKENS:-248045,846,198,7734,264,12654,436,34810,6297,1608,264,10675,32
+ 37
+ 38 generation prompts, and three passages per category cannot establish task accuracy. The first passage of each
+ 64 the two settings on any prompt but Creative, so a single coding number does not describe the model. The
+ 80 can be repeated position by position and acceptance counted at all 255 decisions; it measures throughput,
+ 82 Keeping the prompts fixed is what makes a later run comparable with an earlier one.
+
+
+
+
+ ctx_execute language="python" code="import pathlib,re\np=pathlib.Path(\"bench/results/2026-12-12-qwen38-prune...
+ Prompts links ok 27 broken [(45, 'pilot/positions.csv')]
+ kl pilot exists True
+ all six nums in both True
+
+
+
+ Reviewing prompt lines for ambiguity on sample usage and parameter mapping while assessing pass criteria.
+
+ Finalizing the pass/fail assessment and severity classification for the report before sending it via the terminal tool.
+
+
+ $ hc send $HC_TERMINAL_ID "Second-pass Prompts review (bench/results/2026-12-12-qwen38-pruned-rx9070/README.md):
+
+ 1 PASS — Six-domain table README.md:56-61 matches verification/repeat/README.md:7-12 exactly: all names and 12 median numbers (116.82→114.37, 96.47→96.00, 82.11→78.05, 73.16→66.29, 65.56→62.87,
+ 67.05→107.99). No digit differs.
+ 2 PASS — README.md:49-51,56-61 attribution matches verification/repeat/README.md:28 (five 96-token first passages; sixth 37-token LRU launcher prompt; three fresh processes/prompt/setting, 128
+ greedy tokens) and examples/qwen38-pruned-pinned.sh:24-25 (37-token default). README.md:65-67 matches repeat/README.md:14 (18 launches/setting, 40.505→44.745 tok/s, 2,345→2,137 ms, one of 18 paired
+ matching).
+ 3 PASS — README.md:41-46: 320/319 and 384/383 tokenizer.py samples match decode-audit.md:73-74,79 and dense-q6.md:44; 24-position pilot/512-router exclusion matches kl/README.md:36.
+ 4 PASS — README.md:84-93 matches verification/run.sh:5 (SPEC=6 MAX_NEW=64), verification/README.md:5,9,11 (token 328, argmax 2523, differing residual hashes, 22 windows/64 IDs, 113 SPEC=6 vs 121
+ SPEC=0), and repeat/control.sh:6,10-17 plus repeat/README.md:20 (128 tokens, fixed-six pair sharing 102, plain pair diverging after ten).
+ 5 PASS — README.md:74-77: coding/database-follow continuations are 256 IDs; database also run freely via launcher at decode-next.md:22-23,256 generated at :9; fiction 64/essay 62 IDs, two 512-token
+ samples per drafter-comparison.md:57.
+ 6 FAIL — Links: one broken in Prompts; no unmeasured causal claim found (derived spread/throughput statements README.md:63-64,80-82 are table-supported).
+
+ Remaining defect: MEDIUM README.md:45 pilot link (pilot/positions.csv) broken; correct target kl/pilot/positions.csv exists (kl/README.md:36 is kl-relative). No other defects."
+
+ {"started":true,"status":"working","turn":0}
+
+ Took 0.2s
+
+
+
+ Second-pass Prompts review (bench/results/2026-12-12-qwen38-pruned-rx9070/README.md):
+
+ 1 PASS — Six-domain table README.md:56-61 matches verification/repeat/README.md:7-12 exactly: all names and 12 median numbers (116.82→114.37, 96.47→96.00, 82.11→78.05, 73.16→66.29, 65.56→62.87,
+ 67.05→107.99). No digit differs.
+ 2 PASS — README.md:49-51,56-61 attribution matches verification/repeat/README.md:28 (five 96-token first passages; sixth 37-token LRU launcher prompt; three fresh processes/prompt/setting, 128
+ greedy tokens) and examples/qwen38-pruned-pinned.sh:24-25 (37-token default). README.md:65-67 matches repeat/README.md:14 (18 launches/setting, 40.505→44.745 tok/s, 2,345→2,137 ms, one of 18 paired
+ matching).
+ 3 PASS — README.md:41-46: 320/319 and 384/383 tokenizer.py samples match decode-audit.md:73-74,79 and dense-q6.md:44; 24-position pilot/512-router exclusion matches kl/README.md:36.
+ 4 PASS — README.md:84-93 matches verification/run.sh:5 (SPEC=6 MAX_NEW=64), verification/README.md:5,9,11 (token 328, argmax 2523, differing residual hashes, 22 windows/64 IDs, 113 SPEC=6 vs 121
+ SPEC=0), and repeat/control.sh:6,10-17 plus repeat/README.md:20 (128 tokens, fixed-six pair sharing 102, plain pair diverging after ten).
+ 5 PASS — README.md:74-77: coding/database-follow continuations are 256 IDs; database also run freely via launcher at decode-next.md:22-23,256 generated at :9; fiction 64/essay 62 IDs, two 512-token
+ samples per drafter-comparison.md:57.
+ 6 FAIL — Links: one broken in Prompts; no unmeasured causal claim found (derived spread/throughput statements README.md:63-64,80-82 are table-supported).
+
+ Remaining defect: MEDIUM README.md:45 pilot link (pilot/positions.csv) broken; correct target kl/pilot/positions.csv exists (kl/README.md:36 is kl-relative). No other defects.
+
+
+ Review sent via hc send $HC_TERMINAL_ID.
+
+ Observational memory: 2 repeated notices this run — observer skipping inferzero/qwen3.6-35b-a3b-mtp (cooldown — details in cooldown log) (×40); observer skipped — all candidates failed
+ (sessionFallback disabled, won't use main model) (×20)
+
+   Prompt Enhancer  anthropic/claude-opus-5-5 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/run/media/system/BigDrive/Strata/Strata-EXL3-embhost (amd-exl3-community)
+↑26k ↓7.8k R806k CH96.2% $0.010 (sub) 5.1%/1.0M (auto)                                                                                                                       (meta) muse-ember-1.1 • max
+bh O▕████████▏ P▕░░░░░░░░▏ X▕░░░░░░░░▏ herdr 0.9.5

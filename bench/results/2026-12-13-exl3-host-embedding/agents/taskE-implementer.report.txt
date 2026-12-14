@@ -1,0 +1,120 @@
+ token-generation pipeline breakdown recorded per run. This harness has not
+ been run yet when written; it makes no speed claim. Numbers appear only
+ once `results.csv` and `summary.md` exist beside this file.
+
+ ... (186 more lines, 196 total, ctrl+o to expand)
+
+
+
+ edit /run/media/system/BigDrive/Strata/Strata-EXL3-embhost/bench/results/2026-12-13-exl3-host-embedding/ab15/README.md
+
+ Could not find the exact text in /run/media/system/BigDrive/Strata/Strata-EXL3-embhost/bench/results/2026-12-13-exl3-host-embedding/ab15/README.md. The old text must match exactly including all
+ whitespace and newlines.
+
+
+
+ ctx_execute language="python" code="import pathlib\np=pathlib.Path(\"bench/results/2026-12-13-exl3-host-embed...
+ 119 '- `EXL3 expert stream ready (<slots> slots/layer, ...)` (:7954)slots'
+
+
+
+
+ edit /run/media/system/BigDrive/Strata/Strata-EXL3-embhost/bench/results/2026-12-13-exl3-host-embedding/ab15/README.md
+
+      ...
+  115
+  116 - hit rate — serve line `decode expert cache hit rate: <pct>%` (:16837),
+  117   or the CLI `R4 expert-cache hits ... = <fraction>` (:18029; the column
+  118   holds percent)
+ -119 - `EXL3 expert stream ready (<slots> slots/layer, ...)` (:7954) slots
+ +119 - `EXL3 expert stream ready (<slots> slots/layer, ...)` (:7954) — slots
+  120   corroboration, recorded in `stream_slots_per_layer`
+  121 - spec rounds/accepted — `speculation <r> rounds of 6, drafts accepted
+  122   <a> of <d>` (:17808)
+  123
+      ...
+
+
+
+ $ bash -n bench/results/2026-12-13-exl3-host-embedding/ab15/ab15.sh && echo SYNTAX_OK; bench/results/2026-12-13-exl3-host-embedding/ab15/ab15.sh --dry-run >/tmp/ab15-dry2.txt 2>&1; echo dry_exit=$?;
+ grep -c '^  STRATA_EXL3_EMB=' /tmp/ab15-dry2.txt; ls -la bench/results/2026-12-13-exl3-host-embedding/ab15/; wc -l bench/results/2026-12-13-exl3-host-embedding/ab15/ab15.sh
+ bench/results/2026-12-13-exl3-host-embedding/ab15/README.md
+
+ ... (6 earlier lines, ctrl+o to expand)
+ -rwxr-xr-x. 1 aaltamirano aaltamirano 27691 Dec 13 00:47 ab15.sh
+ -rw-r--r--. 1 aaltamirano aaltamirano 10197 Dec 13 00:48 README.md
+   547 bench/results/2026-12-13-exl3-host-embedding/ab15/ab15.sh
+   196 bench/results/2026-12-13-exl3-host-embedding/ab15/README.md
+   743 total
+
+ Took 0.0s
+
+
+ Final verification: syntax, dry-run count, and that only the new ab15/ files were created.
+
+
+ $ git status --porcelain -- bench/results/2026-12-13-exl3-host-embedding/ab15 examples/qwen38-pruned-pinned.sh src/program/generate.cpp 2>&1 | head -20; echo ---; git status --porcelain 2>&1 | head
+ -30
+
+ ... (6 earlier lines, ctrl+o to expand)
+ ?? bench/results/2026-12-13-exl3-host-embedding/agents/doc-review2.report.txt
+ ?? bench/results/2026-12-13-exl3-host-embedding/agents/doc-review2.wait.json
+ ?? bench/results/2026-12-13-exl3-host-embedding/agents/taskE-implementer.txt
+ ?? bench/results/2026-12-13-exl3-host-embedding/agents/taskE-implementer.wait.json
+ ?? data/qwen38-coder-tokenizer/
+
+ Took 0.0s
+
+
+
+ $ echo "HC_TERMINAL_ID=${HC_TERMINAL_ID:-unset}"
+
+ HC_TERMINAL_ID=t4x
+
+ Took 0.0s
+
+
+ Analyzing log patterns and constructing a concise bash command to send the report to t4c under word count constraints.
+
+
+ $ hc send t4c "E done. Created only bench/results/2026-12-13-exl3-host-embedding/ab15/{ab15.sh,README.md} (no results yet; not run). 15 prompts x2 arms ABBA within prompt, flock ~/strata-bench.lock
+ whole script, fresh process/run: STRATA_EXL3_EMB=<arm> STRATA_DECODE_TIMING=1 STRATA_EXL3_PROF=1 TOKENS=\$(cat <ids>) MAX_NEW=128 SPEC=6 bash examples/qwen38-pruned-pinned.sh > <prompt>-<arm>.log.
+ Archive-prev for csv/summary/logs, failed rows exit!=0+empty metrics, summaries printed+summary.md (per-prompt values, host-vram deltas, median overall+domain). Dry-run: 30 commands, no lock/writes;
+ bash -n OK. Parser also tested in /tmp on synthetic logs + real spec6.log (no model launch).
+
+ Patterns (last match): arm-host 'strata generate: EXL3 token embedding [0-9.]+ MiB in pinned host RAM (freed for the expert cache); STRATA_EXL3_EMB=vram keeps it in VRAM' (generate.cpp:4337),
+ vram=no such line (:4283); decode '^decode\\s+\\d+ tokens in [0-9.]+ ms\\s*->\\s*([0-9.]+) tok/s' (:17929); prompt '^prefill\\s+(\\d+) tokens in [0-9.]+ ms\\s*->\\s*([0-9.]+) tok/s\\s*\\(time to
+ first token ([0-9.]+) ms\\)' (:17932; tokens=n_prompt-1=95 for 96 ids), fallback stderr :17118; slots/free 'EXL3 expert cache auto: ([0-9.]+) GiB free -> (\\d+) slots/layer' (exl3_experts.cu:2148);
+ output '^output\\s*:\\s*(.*)$' sha256 (:17925); timing 'strata decode timing: ... verify (GPU-reach wait + per-layer host [plan actq jobs CPU] + stage) + commit/emit + draft; per layer-window: CPU
+ experts (entries), VRAM hits, PCIe; adapt wait join, swaps/window' (:16590-99); callback 'strata EXL3 request profile: ... callback = launch + primary + finish + other' (:1207).
+
+ KEY FINDING: decode-timing + request-profile sit in if(o.serve) block (:9934-16974, profile called :16586) so CLI cannot print them. Parser accepts CLI equivalents second, labelled
+ timing_source/profile_source + raw lines: 'verify window wait for rings/pool/host/commit; CPU experts distinct/routed' + 'dispatch plan/activation quantize/jobs/run' (:17836/:17849) into separate
+ cli_* cols; 'EXL3 callback profile ... callback = peer launch + primary service + peer finish + other' (:1230). Row fails if neither breakdown nor neither callback source. Optional: hit rate serve
+ :16837 / CLI R4 :18029, stream-ready :7954, speculation :17808.
+
+ Unconfirmed w/o real run: that destructor callback-profile prints under PROF=1 on CLI SPEC=6 (gate prof&&prof_cb>0 :1229); real dispatch values (0.000 in old tiny spec6.log)."
+
+ {"started":true,"status":"working","turn":44}
+
+ Took 0.2s
+
+
+ Done. Created only bench/results/2026-12-13-exl3-host-embedding/ab15/ab15.sh and README.md in this copy; no model run, no results files yet.
+
+ Verified: bash -n OK; --dry-run prints exactly 30 commands (ABBA within each prompt), takes no lock and writes nothing. Parser also tested in /tmp on synthetic logs and a real existing CLI log (no
+ GPU launch).
+
+ Reported to the coordinator via hc send t4c, including the key source finding: the named decode-timing/request-profile lines are serve-only in this source, so the parser accepts the CLI
+ --stats/callback-profile equivalents second, labelled via timing_source/profile_source with raw lines preserved.
+
+ Observational memory: 2 repeated notices this run — observer skipping inferzero/qwen3.6-35b-a3b-mtp (cooldown — details in cooldown log) (×80); observer skipped — all candidates failed
+ (sessionFallback disabled, won't use main model) (×40)
+
+   Prompt Enhancer  anthropic/claude-opus-5-5 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/run/media/system/BigDrive/Strata/Strata-EXL3-embhost (amd-exl3-community)
+↑89k ↓37k R4.2M CH98.9% $0.044 (sub) 10.8%/1.0M (auto)                                                                                                                       (meta) muse-ember-1.1 • max
+bh O▕████████▏ P▕░░░░░░░░▏ X▕█░░░░░░░▏ herdr 0.9.5

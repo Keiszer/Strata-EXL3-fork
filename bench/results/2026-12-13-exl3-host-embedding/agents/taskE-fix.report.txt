@@ -1,0 +1,120 @@
+ +146   <lo>..<hi>, total <total> slots` (`exl3_experts.cu:1568`), recorded as
+ +147   `layer_balance_*`
+  134
+  135 Columns: the required set is
+  136
+ `run,prompt,domain,arm,spec,decode_tok_s,prompt_tokens,prompt_tok_s,ttft_ms,slots_per_layer,vram_free_gib,hit_rate_pct,callback_ms,verify_ms,wait_ms,host_ms,plan_ms,actq_ms,jobs_ms,cpu_ms,stage_ms,c
+ ommit_ms,draft_ms,adapt_wait_ms,adapt_join_ms,swaps_per_window,cpu_experts_ms,vram_hits_ms,pcie_ms,output_sha256,arm_confirmed,raw_timing,exit`,
+  137 plus provenance and split columns (`timing_source`, `profile_source`,
+      ...
+  139 `callback_other_ms`, `raw_profile`, `raw_dispatch`, the `cli_*` CLI-stats
+  140 columns, `spec_rounds`, `spec_accepted`, `spec_drafts`,
+  141 `stream_slots_per_layer`, `exl3prof_count`,
+  142 `exl3prof_plan_ms_window_median`, `exl3prof_prep_ms_window_median`,
+ -143 `exl3prof_join_ms_window_median`). Breakdown columns are named after the fields
+ +157 `exl3prof_join_ms_window_median`, `per_token_ms`, `phase_ple_ms`,
+ +158 `phase_embed_ms`, `phase_layers_ms`, `phase_head_ms`, `phase_readback_ms`,
+ +159 `phase_sample_ms`, `raw_phases`, `tgraph_wait_ms`, `tgraph_pool_ms`,
+ +160 `tgraph_flushes`, `tgraph_positions`, `ple_io`, `layer_balance_moves`,
+ +161 `layer_balance_min`, `layer_balance_max`, `layer_balance_total_slots`,
+ +162 `dispatch_printed_zero`, `exl3prof_plan_ms_window_mean`,
+ +163 `exl3prof_prep_ms_window_mean`, `exl3prof_join_ms_window_mean`).
+ +164 Breakdown columns are named after the fields
+  144 the engine prints, and the raw line is kept in `raw_timing` (and
+ -145 `raw_profile` / `raw_dispatch`), so nothing is lost if a name changes.
+ +166 `raw_profile` / `raw_dispatch` / `raw_phases`), so nothing is lost if a
+ +167 name changes. One flag needs reading care: `dispatch_printed_zero=1`
+ +168 means the dispatch line printed all four values as `0.000` — in both
+ +169 prose1 logs of 2026-12-13 it does. That is a printed zero, not a
+ +170 measurement that dispatch costs nothing; `summary.md` repeats this note
+ +171 next to the dispatch deltas whenever the flag is set.
+  146
+  147 ### Source note: two named lines are serve-only in this source
+  148
+  149 The decode-timing line the breakdown was specified from
+      ...
+  182 window; `pool`/`host`/`run` in place of `per-layer host`/`stage`/`CPU`;
+  183 expert counts where the timing line has ms), so they are kept in their
+  184 own `cli_*` columns and never merged into the decode-timing columns.
+  185 `summary.md` keeps the two breakdowns in separate tables (the `exl3 prof`
+ -186 per-window medians appear in the CLI-stats table, labelled per window).
+ +212 per-window mean/median and the per-token host phases, embed included,
+ +213 appear in the CLI-stats table, labelled per window / per token).
+  187 To require the named serve breakdown line strictly instead, tighten
+  188 `breakdown_ok` in `parse_and_append` in `ab15.sh` — on this source that
+  189 would fail every CLI row, which is why the equivalent is accepted and
+  190 labelled rather than hidden. The callback profile stays optional by
+      ...
+  198    on host rows, no embedding line on vram rows).
+  199 2. No missing required metric on any row: decode tok/s, prompt
+  200    tokens/tok/s, slots/layer and GiB free, and a breakdown from one
+  201    labelled source (`timing_source` the same on both arms of a prompt
+ -202    for the delta to be meaningful). Callback columns may be empty with
+ +229    for the delta to be meaningful; on `cli_stats` rows that includes
+ +230    `per_token_ms` and all six `phase_*_ms`, embed among them). Callback
+ +231    columns may be empty with
+  203    `profile_source=none` in CLI mode (see the source note).
+  204 3. `slots_per_layer` higher on host than vram on the same prompt — the
+  205    table is 1,184 MiB on this model (248,320 × 2,560 BF16, `generate.cpp:4275`),
+  206    about 17 slots/layer at 1.50 MiB per slot (plan.md, measured on the
+      ...
+
+
+
+ $ bash -n bench/results/2026-12-13-exl3-host-embedding/ab15/ab15.sh && echo SYNTAX_OK; bench/results/2026-12-13-exl3-host-embedding/ab15/ab15.sh --dry-run >/tmp/ab15-dry5.txt 2>&1; echo dry_exit=$?;
+ grep -c '^  STRATA_EXL3_EMB=' /tmp/ab15-dry5.txt; grep -c "phase_embed\|token host phases\|dispatch_printed_zero" /tmp/ab15-dry5.txt; ls -lt bench/results/2026-12-13-exl3-host-embedding/ab15/ | head
+ -12
+
+ ... (9 earlier lines, ctrl+o to expand)
+ -rw-r--r--. 1 aaltamirano aaltamirano 32554 Dec 13 00:50 prose3-vram.log
+ -rw-r--r--. 1 aaltamirano aaltamirano 31512 Dec 13 00:50 prose2-vram.log
+ -rw-r--r--. 1 aaltamirano aaltamirano 36257 Dec 13 00:49 prose2-host.log
+ -rw-r--r--. 1 aaltamirano aaltamirano 28648 Dec 13 00:49 prose1-host.log
+ -rw-r--r--. 1 aaltamirano aaltamirano 29987 Dec 13 00:49 prose1-vram.log
+
+ Took 0.0s
+
+
+ Counting matched lines and framing a concise report with parsed metrics, gate fix, and column changes for both logs.
+
+
+ $ hc send t4c "E fix done (gate + addendum). Changes in ab15/ab15.sh+README.md only: (1) callback_ms removed from core_ok; profile_source is now literally 'none' with empty callback cols on CLI
+ rows; timing source still required, and for cli_stats rows phases_ok (per_token + all six phases) is now also required in breakdown_ok. (2) exl3 prof captured as exl3prof_count + mean AND median per
+ window (plan/prep/join, _window_mean/_median cols, never merged into callback_ms). (3) token host phases parsed: per_token_ms, phase_ple/embed/layers/head/readback/sample_ms + raw_phases; embed
+ source generate.cpp:17989, per-token :17982. Optional: tgraph_wait/pool_ms, tgraph_flushes/positions (:18043), ple_io raw line (:17995), layer_balance moves/min/max/total_slots
+ (exl3_experts.cu:1568). (4) dispatch_printed_zero=1 when all four dispatch values print 0.000 (0 when nonzero, empty when absent); summary.md prints the printed-zero note.
+ ABBA/flock/archive-prev/dry-run unchanged; the coordinator's stopped-run logs/results.csv untouched (parser tests wrote only /tmp).
+
+ Parser over the two real logs (bash -n OK, dry-run 30, both rc=0, exit=0):
+ vram: decode 66.29, prompt 95 tok @41.48 tok/s, ttft 2316.8, slots 113, free 8.57 GiB, sha ddb225be..., arm_confirmed=1, timing=cli_stats, profile=none; per_token 15.086, PLE .548 embed .366 LAYERS
+ 21.829 head 1.085 readback .166 sample .095; verify wait 12.692 pool 13.616 host .075 commit .013; dispatch_printed_zero=1; tgraph 11.836/9.868 flush0 pos96; balance 1054 moves 80..166 total5424;
+ exl3prof n=62 mean (.0743,.3676,.1223) median (.0595,.3150,.0930); spec 62/66/152.
+ host: decode 72.54, prompt 95 @41.95, ttft 2292.1, slots 130 (not 113 in the log; +17 vs vram as expected), free 9.75 GiB, sha 0ec39433..., arm_confirmed=1, timing=cli_stats, profile=none; per_token
+ 13.785, PLE .547 embed .115 LAYERS 21.816 head 1.086 readback .157 sample .097; wait 12.603 pool 12.894 host .078 commit .017; dispatch_printed_zero=1; tgraph 11.758/9.938 flush0 pos96; balance 1186
+ moves 86..186 total 6240; exl3prof n=58 mean (.0850,.3298,.0886) median (.0715,.2865,.0715); spec 58/69/138.
+ Summary smoke-run on these two rows also passes (embed delta -0.251 shown). Ready for the full 30."
+
+ {"started":true,"status":"done","turn":46}
+
+ Took 0.2s
+
+
+ Fixed and reported to the coordinator via hc send t4c.
+
+ Changes (only ab15.sh + README.md in ab15/):
+ - Callback profile no longer required: profile_source=none with empty callback columns is a complete CLI row; timing source remains required, plus per-token phases when the source is cli_stats.
+ - Parsed token host phases into per_token_ms, phase_ple/embed/layers/head/readback/sample_ms (+ raw_phases).
+ - Captured exl3 prof as count + mean and median per window; optional token-graph, ple io, and layer-balance fields.
+ - Added dispatch_printed_zero=1 for all-zero dispatch lines, with a printed-zero note in summary.md.
+
+ Verified on both real logs (bash -n OK, dry-run 30 commands, both rows exit=0):
+ - vram: decode 66.29 tok/s, 113 slots, embed phase 0.366 ms, arm confirmed
+ - host: decode 72.54 tok/s, 130 slots, embed phase 0.115 ms, arm confirmed
+
+   Prompt Enhancer  anthropic/claude-opus-5-5 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/run/media/system/BigDrive/Strata/Strata-EXL3-embhost (amd-exl3-community)
+↑133k ↓62k R8.4M CH99.2% $0.078 (sub) 14.8%/1.0M (auto)                                                                                                                      (meta) muse-ember-1.1 • max
+bh O▕████████▏ P▕░░░░░░░░▏ X▕█░░░░░░░▏ ⠸ [observer] herdr 0.9.5

@@ -1,0 +1,25 @@
+TASK E - IMPLEMENT (scoped; you own the change). Do not run the GPU benchmark; the coordinator runs it.
+
+PROJECT: /run/media/system/BigDrive/Strata/Strata-EXL3-embhost (a COPY). Never touch /run/media/system/BigDrive/Strata/Strata-EXL3-clean.
+
+GOAL: a 15-prompt A/B of the new embedding-placement switch (STRATA_EXL3_EMB=vram vs host), one run per prompt per arm, 128 generated tokens, recording decode throughput and the token-generation pipeline breakdown.
+
+IMPORTANT DESIGN CONSTRAINT the coordinator established: the 15 inputs are token-id sequences (bench/results/2026-12-12-qwen38-pruned-rx9070/kl/inputs/{prose,math,science,creative,code}{1,2,3}.ids, 96 ids each). The serve path takes text and would retokenize them, so this harness drives the CLI runner instead: examples/qwen38-pruned-pinned.sh with TOKENS=<that file>, MAX_NEW=128, SPEC=6 (the generation studies' setting), and the arm's STRATA_EXL3_EMB in the environment. Read that launcher first; it execs build-hip/strata and passes the environment through, and it is the same launcher the existing fp16/database logs were produced with.
+
+DELIVERABLE: bench/results/2026-12-13-exl3-host-embedding/ab15/ containing ab15.sh, a README.md, and (when run) results.csv plus per-run logs.
+
+ab15.sh must:
+1. Loop 15 prompts x 2 arms, ABBA-interleaved WITHIN each prompt (vram,host then host,vram on the next prompt, alternating), one run each - 30 runs total. Hold one flock on ~/strata-bench.lock for the whole script (CONTINUE.md: scripts with their own flock are invoked without an outer lock).
+2. Per run, in a fresh process: STRATA_EXL3_EMB=<arm> STRATA_DECODE_TIMING=1 STRATA_EXL3_PROF=1 TOKENS="$(cat <ids>)" MAX_NEW=128 SPEC=6 bash examples/qwen38-pruned-pinned.sh > <per-run log> 2>&1. GPU work serialized by the flock; no other GPU process is assumed.
+3. Verify the arm actually took effect: the engine prints a line like "strata generate: EXL3 token embedding 1212 MiB in pinned host RAM (freed for the expert cache); STRATA_EXL3_EMB=vram keeps it in VRAM" - read the real text in src/program/generate.cpp before you write the pattern. host must say pinned host RAM, vram must print nothing. If the arm cannot be confirmed from the log the row is a failed row; an unverified A/B is worthless.
+4. Parse, per run, with the patterns you find in the engine source (grep src/program/generate.cpp for the exact fprintf strings; the coordinator has NOT confirmed them on a real run, so tolerate a missing optional field and mark the row failed only if a REQUIRED one is missing). Required: decode tok/s; prompt tokens and prompt tok/s; slots/layer and "X GiB free"; the decode-timing breakdown line; the EXL3 request profile line (callback ms and its split). Optional (record when present, never fail the row): decode expert cache hit rate, "expert stream ready", spec rounds/accepted.
+5. The breakdown is the point: split the decode-timing line into its own columns (verify, GPU-reach wait, per-layer host total and its plan/actq/jobs/CPU parts, stage, commit/emit, draft, adapt wait, adapt join, swaps/window, and the per layer-window CPU experts / VRAM hits / PCIe). Name the columns after the fields the engine prints, and record the raw line in a column too, so nothing is lost if a name changes.
+6. results.csv columns at minimum: run,prompt,domain,arm,spec,decode_tok_s,prompt_tokens,prompt_tok_s,ttft_ms,slots_per_layer,vram_free_gib,hit_rate_pct,callback_ms,verify_ms,wait_ms,host_ms,plan_ms,actq_ms,jobs_ms,cpu_ms,stage_ms,commit_ms,draft_ms,adapt_wait_ms,adapt_join_ms,swaps_per_window,cpu_experts_ms,vram_hits_ms,pcie_ms,output_sha256,arm_confirmed,raw_timing,exit. Domain = the prompt's category (prose/math/science/creative/code).
+7. Never overwrite silently: move an existing results.csv and per-run logs to <name>.prev-<timestamp> with a printed line. A failed run writes a row with exit != 0 and empty metrics.
+8. --dry-run prints the 30 commands and every pattern it will use, launches nothing, takes no lock, writes nothing.
+9. Summaries at the end: per-prompt medians per arm (n=1, so just the values), the per-prompt delta (host - vram) for decode tok/s and each breakdown component, and the median of those deltas with the domain breakdown. Print them; also write summary.md next to results.csv.
+10. README.md: the design, why the CLI runner and not the serve path, the exact env per arm, the parse patterns, what a PASS looks like (arm confirmed on all 30 runs, no missing required metric, a decode delta with its sign and the breakdown explaining it), and how to re-run.
+
+Verify with bash -n and --dry-run only. No model launch, no ninja, no subagents. Keep the house style: plain words, numbers with what they were measured on.
+
+REPORT (via hc send): files created, the exact patterns used for each field, the --dry-run command count, and anything you could not confirm without a real run. Under 400 words.
